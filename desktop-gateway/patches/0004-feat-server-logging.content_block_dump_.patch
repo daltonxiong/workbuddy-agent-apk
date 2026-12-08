@@ -1,0 +1,372 @@
+From faf00fef8129ead26d8ff268f56b32b2cdeeb9ce Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 22:46:06 +0800
+Subject: [PATCH 4/4] =?UTF-8?q?feat(server):=20=E5=86=85=E5=AE=B9=E6=8B=A6?=
+ =?UTF-8?q?=E6=88=AA=E5=8F=96=E8=AF=81=E8=90=BD=E7=9B=98=EF=BC=88logging.c?=
+ =?UTF-8?q?ontent=5Fblock=5Fdump=5F*=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+对齐手机端 3.10.2 的取证机制：ErrContentBlocked 时把出站 body 原样落到
+<state 同目录>/content-blocks/（单份 ≤8 MiB、留 20 份），文件名带纳秒后缀
+保证按名排序即按时间排序；落盘失败只 WARN，绝不影响请求本身。
+新增 ContentDumper + 三个配置项（缺省 true/8/20，改动需重启）。
+---
+ cmd/server/config.go                      |  24 ++++
+ cmd/server/main.go                        |  17 +++
+ internal/server/contentblock_dump.go      | 128 ++++++++++++++++++++++
+ internal/server/contentblock_dump_test.go |  89 +++++++++++++++
+ internal/server/handler.go                |  10 ++
+ 5 files changed, 268 insertions(+)
+ create mode 100644 internal/server/contentblock_dump.go
+ create mode 100644 internal/server/contentblock_dump_test.go
+
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index cb8a6ca..a3415c5 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -46,6 +46,17 @@ type Config struct {
+ 		// 关掉。关闭后 Event.ClientIP/UserAgent 保持为空，归档里不出现该字段。
+ 		// 热生效（经 livecfg 快照），无需重启。
+ 		RequestClientInfo bool `json:"request_client_info"`
++		// ContentBlockDumpEnabled 上游内容拦截（ErrContentBlocked）时把出站请求体
++		// 落盘到 <state_file 所在目录>/content-blocks/ 的开关，缺省 true。
++		// 用途：上游审核是逐字匹配，被拦时只有原体能定位到具体指纹（配离线二分工具）。
++		// 落盘体含完整对话内容（可能是敏感数据），纯个人部署留着自己排查没问题，
++		// 共享部署可关掉。装配期读取，改动需重启。
++		ContentBlockDumpEnabled bool `json:"content_block_dump_enabled"`
++		// ContentBlockDumpMaxMB 单份落盘上限（MiB），缺省 8；超限不落盘（只记 WARN），
++		// 避免一次大上下文请求把磁盘写爆。<=0 回落默认。
++		ContentBlockDumpMaxMB int `json:"content_block_dump_max_mb"`
++		// ContentBlockDumpKeep 保留份数，缺省 20；超出按文件名时间戳删最旧。
++		ContentBlockDumpKeep int `json:"content_block_dump_keep"`
+ 	} `json:"logging"`
+ 
+ 	Server struct {
+@@ -284,6 +295,11 @@ func Default() *Config {
+ 	// 缺省 true 靠显式赋值实现（同 Schedule 开关）：JSON 里键缺席时字段保留此值，
+ 	// 只有显式 false 才关闭来源记录。
+ 	c.Logging.RequestClientInfo = true
++	// 内容拦截取证落盘：缺省开、8 MiB / 留 20 份（与手机端内置网关一致）。
++	// 同样靠"先 Default() 再 Unmarshal"实现缺省 true，显式 false 才关。
++	c.Logging.ContentBlockDumpEnabled = true
++	c.Logging.ContentBlockDumpMaxMB = 8
++	c.Logging.ContentBlockDumpKeep = 20
+ 	c.Schedule.CheckinHours = []int{9, 21}
+ 	c.Schedule.TravelHours = []int{9, 21}
+ 	c.Schedule.ActivityHours = []int{10}
+@@ -507,6 +523,14 @@ func (c *Config) normalize() error {
+ 	if c.Logging.RequestArchiveMaxMB <= 0 {
+ 		c.Logging.RequestArchiveMaxMB = 100
+ 	}
++	// 取证落盘上限/份数：<=0 回落默认（负数语义不明，静默钳 0 会把功能悄悄关掉，
++	// 而 0 份等于不保留任何现场，与"缺省开启"矛盾——这两种情况都按默认处理）。
++	if c.Logging.ContentBlockDumpMaxMB <= 0 {
++		c.Logging.ContentBlockDumpMaxMB = 8
++	}
++	if c.Logging.ContentBlockDumpKeep <= 0 {
++		c.Logging.ContentBlockDumpKeep = 20
++	}
+ 	// 入站读取上限（issue #100）：空值回落默认 300s；"0" 合法（不限制）；
+ 	// 负值无语义，fail fast（静默钳 0 会把保护悄悄关掉）。
+ 	if c.Server.ReadTimeout == "" {
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index c90f5ec..b1c3657 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -327,6 +327,20 @@ func main() {
+ 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
+ 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
+ 
++	// 内容拦截取证落盘（logging.content_block_dump_*）：与 state 同目录的
++	// content-blocks/，装配期构造（改配置需重启）。
++	var contentDump *server.ContentDumper
++	if cfg.Logging.ContentBlockDumpEnabled {
++		contentDump = server.NewContentDumper(
++			stateSibling(cfg.StateFile, "content-blocks"),
++			cfg.Logging.ContentBlockDumpMaxMB,
++			cfg.Logging.ContentBlockDumpKeep,
++		)
++		dumpDir := stateSibling(cfg.StateFile, "content-blocks")
++		log.Printf("[contentdump] 内容拦截取证落盘已启用: %s（单份 ≤%d MiB，留 %d 份）",
++			dumpDir, cfg.Logging.ContentBlockDumpMaxMB, cfg.Logging.ContentBlockDumpKeep)
++	}
++
+ 	h := server.NewHandler(server.Config{
+ 		Pool:         p,
+ 		Upstream:     up,
+@@ -339,6 +353,7 @@ func main() {
+ 		Live:         live,
+ 		Usage:        rec,
+ 		RequestLog:   requestLog,
++		ContentDump:  contentDump,
+ 		PromptMode:   cfg.Prompt.Mode,
+ 		PromptText:   cfg.PromptText,
+ 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
+@@ -587,6 +602,8 @@ func restartRequiredFields(c *Config) []string {
+ 	}
+ 	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
+ 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
++	// 取证落盘器在装配期按这三项构造（目录/上限/份数），运行期不再读取。
++	out = append(out, "logging.content_block_dump_enabled", "logging.content_block_dump_max_mb", "logging.content_block_dump_keep")
+ 	out = append(out, "server.read_timeout")
+ 	return out
+ }
+diff --git a/internal/server/contentblock_dump.go b/internal/server/contentblock_dump.go
+new file mode 100644
+index 0000000..16859ed
+--- /dev/null
++++ b/internal/server/contentblock_dump.go
+@@ -0,0 +1,128 @@
++// contentblock_dump.go 上游内容防火墙「误报」的取证落盘。
++//
++// 为什么需要：上游内容审核是按**逐字匹配**拦的（不是语义审核），DSH / Claude Code 这类
++// 客户端的一手 system prompt 一旦命中就直接 400（code=11-128），客户端只看到"内容被拦"，
++// 根本不知道是哪一句触发的。手机端（workbuddy-agent-apk 的网关补丁）的做法是：被拦时
++// 把**出站请求体**原样落盘到 data/content-blocks/，配一个离线二分工具
++// （cmd/fingerprint-probe -body-file … -bisect）逐段裁剪，几十次探针就能收敛到最小触发串。
++//
++// 本文件是那套机制的桌面版：不参与任何路由/重试决策，只在 ErrContentBlocked 分支
++// 旁路写一份现场——写失败也绝不影响请求本身（只打 WARN）。
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"log"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++)
++
++// ContentDumper 落盘器。零值不可用，用 NewContentDumper 构造。
++type ContentDumper struct {
++	dir      string
++	maxBytes int64 // 单份上限（超了不写：与其截断成"看不出指纹"的残体，不如记一条日志）
++	keep     int   // 保留份数（按文件名时间戳排序，删最旧）
++	mu       sync.Mutex
++}
++
++// NewContentDumper 构造落盘器；maxMB / keep 非正值回落 8 MiB / 20 份（与手机端一致）。
++func NewContentDumper(dir string, maxMB, keep int) *ContentDumper {
++	if maxMB <= 0 {
++		maxMB = 8
++	}
++	if keep <= 0 {
++		keep = 20
++	}
++	return &ContentDumper{dir: dir, maxBytes: int64(maxMB) << 20, keep: keep}
++}
++
++// Dump 落盘一份被拦截的出站请求体，返回文件路径（失败/跳过返回空串）。
++// realm/model/upstreamRequestID 只写进日志，帮助把现场对回具体请求。
++func (d *ContentDumper) Dump(body []byte, realm, model, upstreamRequestID string) string {
++	if d == nil || len(body) == 0 {
++		return ""
++	}
++	if int64(len(body)) > d.maxBytes {
++		log.Printf("WARN: [server] content blocked: outbound body %d bytes exceeds dump limit %d, not dumped",
++			len(body), d.maxBytes)
++		return ""
++	}
++
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	if err := os.MkdirAll(d.dir, 0o750); err != nil {
++		log.Printf("WARN: [server] content block dump mkdir %s: %v", d.dir, err)
++		return ""
++	}
++	// 文件名 = content-block-<秒>-<纳秒>：同一秒内多个请求不会互相覆盖，且按名字
++	// 排序严格等于按时间排序（trim 按名字删最旧，随机后缀会破坏这个不变量）。
++	now := time.Now()
++	name := fmt.Sprintf("content-block-%s-%09d.json", now.Format("20060102-150405"), now.Nanosecond())
++	path := filepath.Join(d.dir, name)
++	if err := os.WriteFile(path, body, 0o600); err != nil {
++		log.Printf("WARN: [server] content block dump write %s: %v", path, err)
++		return ""
++	}
++	d.trimLocked()
++
++	log.Printf("WARN: [server] content blocked: outbound body dumped to %s (%d bytes, realm=%s model=%s upstream_request_id=%s)",
++		path, len(body), realm, model, upstreamRequestID)
++	return path
++}
++
++// trimLocked 只保留最新 keep 份。调用方必须已持锁。
++func (d *ContentDumper) trimLocked() {
++	entries, err := os.ReadDir(d.dir)
++	if err != nil {
++		return
++	}
++	var names []string
++	for _, e := range entries {
++		n := e.Name()
++		if e.IsDir() || !strings.HasPrefix(n, "content-block-") || !strings.HasSuffix(n, ".json") {
++			continue
++		}
++		names = append(names, n)
++	}
++	if len(names) <= d.keep {
++		return
++	}
++	sort.Strings(names)
++	for _, n := range names[:len(names)-d.keep] {
++		if err := os.Remove(filepath.Join(d.dir, n)); err != nil {
++			log.Printf("WARN: [server] content block dump trim %s: %v", n, err)
++		}
++	}
++}
++
++// upstreamRequestIDOf 从上游错误体里捞 request id（字段名各版本不一：
++// requestId / request_id / request-id 都见过）。捞不到返回空串——只影响日志可读性。
++func upstreamRequestIDOf(respBody []byte) string {
++	if len(respBody) == 0 {
++		return ""
++	}
++	var probe map[string]any
++	if err := json.Unmarshal(respBody, &probe); err != nil {
++		return ""
++	}
++	for _, k := range []string{"requestId", "request_id", "request-id", "requestID"} {
++		if v, ok := probe[k].(string); ok && strings.TrimSpace(v) != "" {
++			return strings.TrimSpace(v)
++		}
++	}
++	// 常见形态：{"error":{"requestId":"…"}}
++	if e, ok := probe["error"].(map[string]any); ok {
++		for _, k := range []string{"requestId", "request_id", "request-id"} {
++			if v, ok := e[k].(string); ok && strings.TrimSpace(v) != "" {
++				return strings.TrimSpace(v)
++			}
++		}
++	}
++	return ""
++}
+diff --git a/internal/server/contentblock_dump_test.go b/internal/server/contentblock_dump_test.go
+new file mode 100644
+index 0000000..6125b3f
+--- /dev/null
++++ b/internal/server/contentblock_dump_test.go
+@@ -0,0 +1,89 @@
++package server
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// TestContentDumperWritesAndTrims 落盘：内容原样、保留份数生效（删最旧）。
++func TestContentDumperWritesAndTrims(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "content-blocks")
++	d := NewContentDumper(dir, 1, 2)
++
++	first := d.Dump([]byte(`{"first":true}`), "cn", "glm-5.2", "rid-1")
++	if first == "" {
++		t.Fatal("first dump returned empty path")
++	}
++	raw, err := os.ReadFile(first)
++	if err != nil {
++		t.Fatalf("read dump: %v", err)
++	}
++	if string(raw) != `{"first":true}` {
++		t.Errorf("dump content=%q（必须是出站 body 原样，不加壳）", raw)
++	}
++	if !strings.HasPrefix(filepath.Base(first), "content-block-") || !strings.HasSuffix(first, ".json") {
++		t.Errorf("filename=%q", filepath.Base(first))
++	}
++
++	// 同一秒内连写多份：文件名带随机后缀，不能互相覆盖。
++	d.Dump([]byte(`{"second":true}`), "cn", "glm-5.2", "rid-2")
++	third := d.Dump([]byte(`{"third":true}`), "cn", "glm-5.2", "rid-3")
++	if third == first {
++		t.Fatal("同一秒内的落盘文件被覆盖了")
++	}
++
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		t.Fatalf("readdir: %v", err)
++	}
++	if len(entries) != 2 {
++		t.Fatalf("keep=2 生效失败，实际 %d 份", len(entries))
++	}
++	// 留下的必须是最新两份（按文件名时间戳 + 随机后缀排序，删最旧）。
++	for _, e := range entries {
++		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
++		if strings.Contains(string(b), "first") {
++			t.Errorf("最旧的一份被留下了: %s", e.Name())
++		}
++	}
++}
++
++// TestContentDumperSkipsOversize 超过单份上限不落盘（返回空串），避免大上下文写爆磁盘。
++func TestContentDumperSkipsOversize(t *testing.T) {
++	dir := t.TempDir()
++	d := NewContentDumper(dir, 1, 5) // 1 MiB
++	big := make([]byte, 2<<20)
++	if got := d.Dump(big, "cn", "m", ""); got != "" {
++		t.Errorf("oversize dump should be skipped, got %q", got)
++	}
++	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
++		t.Errorf("超限仍写了 %d 份", len(entries))
++	}
++}
++
++// TestContentDumperDisabled 零值/关闭时必须安全（handler 直接判 nil 即可，不 panic）。
++func TestContentDumperNilSafe(t *testing.T) {
++	var d *ContentDumper
++	if got := d.Dump([]byte("x"), "cn", "m", ""); got != "" {
++		t.Errorf("nil dumper should be a no-op, got %q", got)
++	}
++}
++
++// TestUpstreamRequestIDOf 从上游错误体里捞 request id（字段名多变）。
++func TestUpstreamRequestIDOf(t *testing.T) {
++	cases := map[string]string{
++		`{"requestId":"r1"}`:           "r1",
++		`{"request_id":"r2"}`:          "r2",
++		`{"error":{"requestId":"r3"}}`: "r3",
++		`{"code":11,"msg":"blocked"}`:  "",
++		`not json`:                     "",
++		``:                             "",
++	}
++	for in, want := range cases {
++		if got := upstreamRequestIDOf([]byte(in)); got != want {
++			t.Errorf("upstreamRequestIDOf(%q)=%q want %q", in, got, want)
++		}
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 4707e79..814c1cc 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -74,6 +74,10 @@ type Config struct {
+ 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
+ 	RequestLog *reqlog.Recorder
+ 
++	// ContentDump 上游内容拦截的取证落盘（可选；nil = 不落盘）。
++	// 装配期构造、运行期只读：改 logging.content_block_dump_* 需重启生效。
++	ContentDump *ContentDumper
++
+ 	// RecordClientInfo 是否在请求日志里记录调用来源（客户端 IP / User-Agent）。
+ 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
+ 	// 保持为空，归档与面板都不出现来源信息。
+@@ -946,6 +950,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				kind = upstream.Classify(status, string(respBody))
+ 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+ 			}
++			// 取证先行：判定为内容拦截就先留现场（出站 body 落盘），再做降级重试。
++			// 顺序不能反——降级重试会把 body 换成中性提示词，之后落盘的就只是重试体，
++			// 找不到真正触发的那段指纹（手机端就是靠这个现场二分出 DSH 提示词段的）。
++			if kind == upstream.ErrContentBlocked && h.cfg.ContentDump != nil {
++				h.cfg.ContentDump.Dump(body, acct.Realm(), bareModel, upstreamRequestIDOf(respBody))
++			}
+ 			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
+ 			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
+ 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。

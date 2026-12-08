@@ -1,0 +1,314 @@
+From f86ba9d810cc4fdaad505e815c0f58489327c068 Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 22:46:05 +0800
+Subject: [PATCH 2/4] =?UTF-8?q?fix(panel):=20import/cockpit=20=E5=85=BC?=
+ =?UTF-8?q?=E5=AE=B9=E9=9D=A2=E6=9D=BF=E5=AF=BC=E5=87=BA=E7=9A=84=E5=B5=8C?=
+ =?UTF-8?q?=E5=A5=97=E5=BD=A2=EF=BC=88=E5=AF=B9=E9=BD=90=E6=89=8B=E6=9C=BA?=
+ =?UTF-8?q?=E7=AB=AF=203.11.2=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+旧行为：只 unmarshal 成 []cockpitAccount —— 面板单账号导出（对象）直接
+400 cannot unmarshal object，批量嵌套数组被忽略成空字段（成功 0 / 跳过 N）。
+新增 parseImportAccounts：兼容 cockpit 扁平数组、面板单对象、面板批量数组；
+嵌套形 expiresAt 秒→毫秒归一，realm/enterpriseId/device_token 一并落盘，
+导入循环改为显式 realm 优先。
+---
+ internal/panel/import.go             | 154 ++++++++++++++++++++++-----
+ internal/panel/import_compat_test.go |  82 ++++++++++++++
+ 2 files changed, 207 insertions(+), 29 deletions(-)
+ create mode 100644 internal/panel/import_compat_test.go
+
+diff --git a/internal/panel/import.go b/internal/panel/import.go
+index 3ac7050..23e7ace 100644
+--- a/internal/panel/import.go
++++ b/internal/panel/import.go
+@@ -1,6 +1,7 @@
+ package panel
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+@@ -15,23 +16,28 @@ import (
+ 
+ // cockpitAccount 映射 cockpit tools 导出格式的单个账号。
+ type cockpitAccount struct {
+-	ID            string `json:"id"`
+-	Email         string `json:"email"`
+-	UID           string `json:"uid"`
+-	Nickname      string `json:"nickname"`
+-	AccessToken   string `json:"access_token"`
+-	RefreshToken  string `json:"refresh_token"`
+-	TokenType     string `json:"token_type"`
+-	ExpiresAt     int64  `json:"expires_at"`
+-	Domain        string `json:"domain"`
+-	DosageNotify  string `json:"dosage_notify_code"`
+-	PaymentType   string `json:"payment_type"`
+-	Status        string `json:"status"`
+-	UsageUpdatedAt int64 `json:"usage_updated_at"`
+-	LastCheckin   int64  `json:"last_checkin_time"`
+-	CheckinStreak int    `json:"checkin_streak"`
+-	CreatedAt     int64  `json:"created_at"`
+-	LastUsed      int64  `json:"last_used"`
++	ID           string `json:"id"`
++	Email        string `json:"email"`
++	UID          string `json:"uid"`
++	Nickname     string `json:"nickname"`
++	AccessToken  string `json:"access_token"`
++	RefreshToken string `json:"refresh_token"`
++	TokenType    string `json:"token_type"`
++	ExpiresAt    int64  `json:"expires_at"`
++	Domain       string `json:"domain"`
++	// Realm / EnterpriseID / DeviceToken：cockpit tools 不导出这三项，但面板导出
++	// （嵌套形，即 auths/workbuddy-*.json 同构）会带；解析时原样接住并落盘。
++	Realm          string `json:"realm"`
++	EnterpriseID   string `json:"enterprise_id"`
++	DeviceToken    string `json:"device_token"`
++	DosageNotify   string `json:"dosage_notify_code"`
++	PaymentType    string `json:"payment_type"`
++	Status         string `json:"status"`
++	UsageUpdatedAt int64  `json:"usage_updated_at"`
++	LastCheckin    int64  `json:"last_checkin_time"`
++	CheckinStreak  int    `json:"checkin_streak"`
++	CreatedAt      int64  `json:"created_at"`
++	LastUsed       int64  `json:"last_used"`
+ }
+ 
+ // importCockpit 接收 cockpit tools 导出的 JSON 文件，批量导入账号到池中。
+@@ -59,8 +65,8 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	var accounts []cockpitAccount
+-	if err := json.Unmarshal(raw, &accounts); err != nil {
++	accounts, err := parseImportAccounts(raw)
++	if err != nil {
+ 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+ 		return
+ 	}
+@@ -87,8 +93,12 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
+ 			continue
+ 		}
+ 
+-		// 按 domain 推断 realm：workbuddy.ai 家族 → global，否则 cn。
+-		realm := auth.ResolveRealm("", acc.Domain)
++		// realm 优先用导入文件里的显式标识（面板导出的嵌套形带 realm，比按 domain
++		// 后缀推断可靠：国际版企业号也可能挂在非 .ai 域下），缺省才回落推断。
++		realm := strings.TrimSpace(acc.Realm)
++		if realm == "" {
++			realm = auth.ResolveRealm("", acc.Domain)
++		}
+ 
+ 		// cockpit tools 的 expires_at 为毫秒时间戳，转为秒。
+ 		expiresAt := acc.ExpiresAt / 1000
+@@ -107,18 +117,19 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
+ 			ExpiresAt:    expiresAt,
+ 			Domain:       acc.Domain,
+ 			UID:          uid,
++			EnterpriseID: strings.TrimSpace(acc.EnterpriseID),
+ 			Nickname:     nickname,
++			DeviceToken:  strings.TrimSpace(acc.DeviceToken),
+ 			FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", uid)),
+ 		}
+ 
+-		if realm == "global" {
+-			if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
+-				skipped++
+-				errs = append(errs, fmt.Sprintf("uid=%s: set realm failed: %v", uid, err))
+-				continue
+-			}
+-		} else {
+-			_, _ = a.BackfillRealm()
++		// 显式落 realm（不依赖 domain 后缀推断）：面板导出的嵌套形带 realm，
++		// 漏写会让 global 号在重启后按 .ai 后缀重新推断——多数场合一致，但企业号
++		// 挂在自定义域时会漂。非法值直接判失败（BackfillRealmFor 内置 cn/global 校验）。
++		if _, err := auth.BackfillRealmFor(a, realm); err != nil {
++			skipped++
++			errs = append(errs, fmt.Sprintf("uid=%s: set realm failed: %v", uid, err))
++			continue
+ 		}
+ 
+ 		if err := a.SaveAtomic(); err != nil {
+@@ -165,6 +176,91 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
+ 	})
+ }
+ 
++// parseImportAccounts 兼容三种导入形态（对齐手机端 3.11.2 的解析器）：
++//
++//	1. cockpit tools 扁平数组：[{uid,access_token,refresh_token,expires_at(毫秒),...}]
++//	2. 面板单账号导出：  {"auth":{...},"account":{...}}（与 auths/workbuddy-*.json 同构）
++//	3. 面板批量导出：    上面这种对象的数组
++//
++// 修的是什么：旧版只 json.Unmarshal 成 []cockpitAccount，嵌套对象直接报
++// "cannot unmarshal object into Go value of type []panel.cockpitAccount"，
++// 嵌套数组则被扁平结构忽略成空字段 → 表现为 400 或"成功 0 个、跳过 N 个"。
++func parseImportAccounts(raw []byte) ([]cockpitAccount, error) {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 {
++		return nil, fmt.Errorf("empty body")
++	}
++	switch trimmed[0] {
++	case '[':
++		var arr []json.RawMessage
++		if err := json.Unmarshal(trimmed, &arr); err != nil {
++			return nil, err
++		}
++		out := make([]cockpitAccount, 0, len(arr))
++		for i, el := range arr {
++			acc, err := parseImportAccount(el)
++			if err != nil {
++				return nil, fmt.Errorf("accounts[%d]: %w", i, err)
++			}
++			out = append(out, acc)
++		}
++		return out, nil
++	case '{':
++		acc, err := parseImportAccount(trimmed)
++		if err != nil {
++			return nil, err
++		}
++		return []cockpitAccount{acc}, nil
++	default:
++		return nil, fmt.Errorf("expect json array or object")
++	}
++}
++
++// parseImportAccount 解析单个账号元素：嵌套形（auth/account）或 cockpit 扁平形。
++// 嵌套形的 expiresAt 是**秒**，这里 ×1000 归一成毫秒，让上层只有一种口径（÷1000 折回秒）。
++func parseImportAccount(raw []byte) (cockpitAccount, error) {
++	var probe map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &probe); err != nil {
++		return cockpitAccount{}, err
++	}
++	if _, nested := probe["auth"]; !nested {
++		var flat cockpitAccount
++		if err := json.Unmarshal(raw, &flat); err != nil {
++			return cockpitAccount{}, err
++		}
++		return flat, nil
++	}
++	var n struct {
++		Auth struct {
++			AccessToken  string `json:"accessToken"`
++			RefreshToken string `json:"refreshToken"`
++			ExpiresAt    int64  `json:"expiresAt"`
++			Domain       string `json:"domain"`
++			Realm        string `json:"realm"`
++		} `json:"auth"`
++		Account struct {
++			UID          string `json:"uid"`
++			EnterpriseID string `json:"enterpriseId"`
++			Nickname     string `json:"nickname"`
++		} `json:"account"`
++		DeviceToken string `json:"device_token"`
++	}
++	if err := json.Unmarshal(raw, &n); err != nil {
++		return cockpitAccount{}, err
++	}
++	return cockpitAccount{
++		UID:          n.Account.UID,
++		Nickname:     n.Account.Nickname,
++		EnterpriseID: n.Account.EnterpriseID,
++		AccessToken:  n.Auth.AccessToken,
++		RefreshToken: n.Auth.RefreshToken,
++		ExpiresAt:    n.Auth.ExpiresAt * 1000,
++		Domain:       n.Auth.Domain,
++		Realm:        n.Auth.Realm,
++		DeviceToken:  n.DeviceToken,
++	}, nil
++}
++
+ // validImportUID 校验导入 uid 是否可用于拼文件名（同 login.go validUID 口径）。
+ func validImportUID(uid string) bool {
+ 	if uid == "" || len(uid) > 64 {
+diff --git a/internal/panel/import_compat_test.go b/internal/panel/import_compat_test.go
+new file mode 100644
+index 0000000..8495bb3
+--- /dev/null
++++ b/internal/panel/import_compat_test.go
+@@ -0,0 +1,82 @@
++package panel
++
++import (
++	"testing"
++)
++
++// TestParseImportAccountsCockpitFlat cockpit tools 的扁平数组必须继续可用（回归）。
++func TestParseImportAccountsCockpitFlat(t *testing.T) {
++	raw := []byte(`[{"id":"x","uid":"u1","email":"a@b.c","access_token":"at1",
++		"refresh_token":"rt1","expires_at":1790000000000,"domain":"www.codebuddy.cn"}]`)
++	got, err := parseImportAccounts(raw)
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if len(got) != 1 || got[0].UID != "u1" || got[0].AccessToken != "at1" {
++		t.Fatalf("unexpected: %+v", got)
++	}
++	if got[0].ExpiresAt != 1790000000000 {
++		t.Errorf("cockpit expires_at 是毫秒，不应被改写: %d", got[0].ExpiresAt)
++	}
++}
++
++// TestParseImportAccountsNestedSingle 面板单账号导出（对象，不是数组）——旧版会直接 400：
++// cannot unmarshal object into Go value of type []panel.cockpitAccount。
++func TestParseImportAccountsNestedSingle(t *testing.T) {
++	raw := []byte(`{"auth":{"accessToken":"at2","refreshToken":"rt2","expiresAt":1790000000,
++		"domain":"www.workbuddy.ai","realm":"global"},
++		"account":{"uid":"u2","enterpriseId":"e2","nickname":"二号"},"device_token":"d2"}`)
++	got, err := parseImportAccounts(raw)
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if len(got) != 1 {
++		t.Fatalf("len=%d want 1", len(got))
++	}
++	acc := got[0]
++	if acc.UID != "u2" || acc.AccessToken != "at2" || acc.RefreshToken != "rt2" {
++		t.Errorf("credentials wrong: %+v", acc)
++	}
++	if acc.Realm != "global" || acc.EnterpriseID != "e2" || acc.Nickname != "二号" {
++		t.Errorf("realm/企业/昵称丢失: %+v", acc)
++	}
++	if acc.DeviceToken != "d2" {
++		t.Errorf("device_token 丢失: %+v", acc)
++	}
++	// 嵌套形的 expiresAt 是秒：解析后要归一成毫秒，导入循环再 /1000 折回秒。
++	if acc.ExpiresAt != 1790000000*1000 {
++		t.Errorf("expiresAt 未从秒归一成毫秒: %d", acc.ExpiresAt)
++	}
++}
++
++// TestParseImportAccountsNestedBatch 面板批量导出（嵌套对象数组）。
++func TestParseImportAccountsNestedBatch(t *testing.T) {
++	raw := []byte(`[
++		{"auth":{"accessToken":"at3","refreshToken":"rt3","expiresAt":1790000001,"domain":"www.codebuddy.cn","realm":"cn"},
++		 "account":{"uid":"u3","enterpriseId":"","nickname":"三号"}},
++		{"auth":{"accessToken":"at4","refreshToken":"rt4","expiresAt":1790000002,"domain":"www.workbuddy.ai","realm":"global"},
++		 "account":{"uid":"u4","enterpriseId":"e4","nickname":"四号"}}
++	]`)
++	got, err := parseImportAccounts(raw)
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if len(got) != 2 {
++		t.Fatalf("len=%d want 2", len(got))
++	}
++	if got[0].Realm != "cn" || got[1].Realm != "global" {
++		t.Errorf("realm 未按文件保留: %q %q", got[0].Realm, got[1].Realm)
++	}
++	if got[1].EnterpriseID != "e4" {
++		t.Errorf("enterpriseId 丢失: %+v", got[1])
++	}
++}
++
++// TestParseImportAccountsRejectsGarbage 非对象/非数组、空体都要明确报错（而不是静默 0 条）。
++func TestParseImportAccountsRejectsGarbage(t *testing.T) {
++	for _, raw := range []string{"", "   ", `"str"`, "123", "[not json]"} {
++		if _, err := parseImportAccounts([]byte(raw)); err == nil {
++			t.Errorf("input %q should fail", raw)
++		}
++	}
++}
