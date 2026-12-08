@@ -1,0 +1,160 @@
+From fad70ae035e904e1da722c14601308071bdae1df Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 23:25:48 +0800
+Subject: [PATCH 7/7] =?UTF-8?q?feat(ui):=20=E5=81=9C=E6=AD=A2=E7=BD=91?=
+ =?UTF-8?q?=E5=85=B3=E6=94=B9=E4=B8=BA=E4=BC=98=E9=9B=85=E9=80=80=E5=87=BA?=
+ =?UTF-8?q?=EF=BC=88stdin=20quit=20=E2=86=92=20Flush=20=E6=B1=A0=20?=
+ =?UTF-8?q?=E2=86=92=20srv.Shutdown=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+外壳原来直接 Kill 子进程，丢了最后一次 pool.Flush()（state.json 的积分/冷却/用量
+最后一轮内存态）。改成：
+
+- 新增 -managed（外壳自动传入）：从 stdin 读 quit/stop/exit 或 EOF 时调用与 Ctrl+C
+  相同的 cancel，走既有「先 Flush 再 srv.Shutdown(5s)」路径，进程 exit 0 并打印 bye；
+- EOF 也算停止指令：外壳异常退出时管道断开，子进程不会变孤儿；
+- 外壳侧：StdinPipe 写 quit → 最多等 8s（Shutdown 超时 5s + 余量）→ 仍不退出才 Kill 兜底，
+  日志区分「已优雅退出（state.json 已落盘）」与「优雅退出超时，强制结束进程」；
+- 不传 -managed 时行为完全不变（控制台交互不受影响）。
+---
+ cmd/server/main.go       |  5 +++++
+ cmd/server/managed.go    | 29 +++++++++++++++++++++++++++++
+ cmd/server/ui_windows.go | 32 ++++++++++++++++++++++++++++++--
+ 3 files changed, 64 insertions(+), 2 deletions(-)
+ create mode 100644 cmd/server/managed.go
+
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index a10d744..e8f0ae5 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -52,6 +52,8 @@ func main() {
+ 	cfgPath := flag.String("config", "config.json", "配置文件路径（默认当前目录 config.json；不存在时自动生成推荐配置）")
+ 	// -ui：Windows 图形外壳（窗口里启停网关、最小化到托盘）。不带任何参数双击时默认也走它。
+ 	showUI := flag.Bool("ui", defaultUI(), "启动图形界面（Windows）：窗口里启停网关，最小化到托盘；网关作为隐藏子进程运行")
++	// managed：桌面外壳托管模式——从 stdin 读 quit/EOF 走优雅退出（外壳自动传入，人不用手动加）。
++	managed := flag.Bool("managed", false, "由桌面外壳托管：stdin 收到 quit 或 EOF 时优雅退出（先落盘再停机）")
+ 	flag.Parse()
+ 
+ 	if *showUI {
+@@ -376,6 +378,9 @@ func main() {
+ 	})
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++	if *managed {
++		go watchStdinQuit(stop)
++	}
+ 	defer stop()
+ 	go sch.Run(ctx)
+ 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
+diff --git a/cmd/server/managed.go b/cmd/server/managed.go
+new file mode 100644
+index 0000000..9659407
+--- /dev/null
++++ b/cmd/server/managed.go
+@@ -0,0 +1,29 @@
++package main
++
++import (
++	"bufio"
++	"log"
++	"os"
++	"strings"
++)
++
++// watchStdinQuit 桌面外壳托管模式（-managed）的优雅退出通道。
++//
++// 背景：Windows 没有 SIGTERM 语义，外壳点「停止」只能 Kill，代价是丢了最后一次
++// `pool.Flush()`（state.json 的积分 / 冷却 / 用量最后一轮内存态）。改成外壳往子进程
++// stdin 写一行 quit，子进程走与 Ctrl+C 完全相同的取消路径：先落盘再 srv.Shutdown。
++//
++// EOF 也当停止指令：外壳异常退出时管道关闭，子进程不会变成孤儿继续跑。
++func watchStdinQuit(cancel func()) {
++	sc := bufio.NewScanner(os.Stdin)
++	for sc.Scan() {
++		switch strings.ToLower(strings.TrimSpace(sc.Text())) {
++		case "quit", "stop", "exit":
++			log.Printf("managed: 收到停止指令（stdin），开始优雅退出")
++			cancel()
++			return
++		}
++	}
++	log.Printf("managed: stdin 已关闭（外壳退出或管道断开），开始优雅退出")
++	cancel()
++}
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+index f6a994e..46643e1 100644
+--- a/cmd/server/ui_windows.go
++++ b/cmd/server/ui_windows.go
+@@ -216,6 +216,7 @@ type uiState struct {
+ 	apiKey  string
+ 	keyCtl  uintptr
+ 	child   *exec.Cmd
++	stdin   io.WriteCloser
+ 	childAt time.Time
+ 
+ 	logLines []string
+@@ -278,7 +279,7 @@ func (s *uiState) startGateway() {
+ 		return
+ 	}
+ 
+-	cmd := exec.Command(exe, "-config", cfg, "-ui=false")
++	cmd := exec.Command(exe, "-config", cfg, "-ui=false", "-managed")
+ 	cmd.Dir = filepath.Dir(cfg) // 网关按 cwd 解析 ./auths、./data
+ 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+ 
+@@ -290,6 +291,15 @@ func (s *uiState) startGateway() {
+ 	cmd.Stdout = outW
+ 	cmd.Stderr = outW
+ 
++	// 优雅停止通道：外壳往 stdin 写一行 quit，子进程先 Flush 池再 srv.Shutdown。
++	stdinPipe, err := cmd.StdinPipe()
++	if err != nil {
++		outR.Close()
++		outW.Close()
++		ui.appendLog("[ui] 建 stdin 管道失败：" + err.Error())
++		return
++	}
++
+ 	if err := cmd.Start(); err != nil {
+ 		outR.Close()
+ 		outW.Close()
+@@ -300,6 +310,7 @@ func (s *uiState) startGateway() {
+ 
+ 	s.mu.Lock()
+ 	s.child = cmd
++	s.stdin = stdinPipe
+ 	s.childAt = time.Now()
+ 	s.logLines = s.logLines[:0]
+ 	s.mu.Unlock()
+@@ -343,11 +354,28 @@ func (s *uiState) startGateway() {
+ func (s *uiState) stopGateway() {
+ 	s.mu.Lock()
+ 	cmd := s.child
++	stdin := s.stdin
+ 	s.mu.Unlock()
+ 	if cmd == nil || cmd.Process == nil {
+ 		return
+ 	}
+-	ui.appendLog(fmt.Sprintf("[ui] 停止网关 pid=%d", cmd.Process.Pid))
++	ui.appendLog(fmt.Sprintf("[ui] 停止网关 pid=%d（先请求优雅退出）", cmd.Process.Pid))
++
++	// 1) 优雅：stdin 写 quit（子进程走与 Ctrl+C 相同的取消路径：Flush 池 + srv.Shutdown）。
++	if stdin != nil {
++		_, _ = io.WriteString(stdin, "quit\n")
++		_ = stdin.Close()
++	}
++	// 2) 等它自己退（最长 8s：srv.Shutdown 超时是 5s，留余量）。
++	for i := 0; i < 80; i++ {
++		if !s.running() {
++			ui.appendLog("[ui] 网关已优雅退出（state.json 已落盘）")
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	// 3) 兜底强杀：子进程卡在某个请求上不肯退时，不能让界面停在「停止中」。
++	ui.appendLog("[ui] 优雅退出超时，强制结束进程")
+ 	_ = cmd.Process.Kill()
+ }
+ 

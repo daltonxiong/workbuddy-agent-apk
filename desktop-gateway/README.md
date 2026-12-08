@@ -15,7 +15,7 @@
 - 补丁能一眼看出**改了手机端的哪些行为**，出问题能逐条回退；
 - 上游源码在 GitHub 与本地都可得，`build-desktop.ps1` 会自动取基线校验并打补丁。
 
-## 六个补丁（前四个对齐手机端 CHANGELOG，后两个是桌面端外壳）
+## 七个补丁（前四个对齐手机端 CHANGELOG，后三个是桌面端增强）
 
 | 补丁 | 手机端来源 | 内容 |
 |---|---|---|
@@ -25,6 +25,7 @@
 | `0004` 取证落盘 | 3.10.2 | `ErrContentBlocked` 时把出站 body 原样落到 `<state 同目录>/content-blocks/`（单份 ≤8 MiB、留 20 份，文件名带纳秒保证按名排序=按时间排序）；新增 `logging.content_block_dump_enabled/_max_mb/_keep`（缺省 true/8/20，改动需重启） |
 | `0005` 本机免密 / 一键登录 | 桌面端新增 | `allow_localhost_no_key`（缺省 false，边界见下节）+ 面板支持 `#key=` 一次性登录 |
 | `0006` 图形外壳 | 桌面端新增 | `wb2api-ui.exe`：窗口启停网关、状态、日志、托盘、API Key 显示/复制、一键打开面板 |
+| `0007` 优雅停止 | 桌面端新增 | `-managed` 托管模式：外壳往子进程 stdin 写 `quit` → 走与 Ctrl+C 同一条「Flush 池 → srv.Shutdown」路径（exit 0，日志有 `bye`）；外壳等 8s 才兜底强杀 |
 
 `0003` 只改「不被误拦」，`0004` 只负责「万一又被拦，留下可二分的现场」——两者配套才等于手机端
 那套防误报机制（手机端另有离线工具 `cmd/fingerprint-probe -body-file … -bisect`，本目录未包含）。
@@ -53,7 +54,7 @@ pwsh .\verify-desktop.ps1 -LocalUrl http://127.0.0.1:7863 -LocalKey <本机api_k
 
 | 能力 | 说明 |
 |---|---|
-| 启动 / 停止网关 | 网关作为**隐藏子进程**跑（自身 exe + `-config`，`CREATE_NO_WINDOW`），与命令行启动同一份配置、同一个工作目录 |
+| 启动 / 停止网关 | 网关作为**隐藏子进程**跑（自身 exe + `-config`，`CREATE_NO_WINDOW`），与命令行启动同一份配置、同一个工作目录。停止是**优雅退出**：stdin 写 `quit` → 池落盘 → `srv.Shutdown`（5s），超时才强杀 |
 | 状态 | 每 2s 轮询 `/healthz`：运行中 / 已停止、可用账号数、监听地址、运行时长 |
 | 日志 | 最近 200 行实时显示，同时写入 `gateway.log` |
 | 最小化 / 关窗 | 都只**收进托盘**（关窗不杀网关）；托盘右键：显示 / 启动 / 停止 / 退出 |
