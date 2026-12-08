@@ -1,7 +1,7 @@
 From f86ba9d810cc4fdaad505e815c0f58489327c068 Mon Sep 17 00:00:00 2001
 From: desktop port <port@local>
 Date: Tue, 8 Dec 2026 22:46:05 +0800
-Subject: [PATCH 2/7] =?UTF-8?q?fix(panel):=20import/cockpit=20=E5=85=BC?=
+Subject: [PATCH 2/9] =?UTF-8?q?fix(panel):=20import/cockpit=20=E5=85=BC?=
  =?UTF-8?q?=E5=AE=B9=E9=9D=A2=E6=9D=BF=E5=AF=BC=E5=87=BA=E7=9A=84=E5=B5=8C?=
  =?UTF-8?q?=E5=A5=97=E5=BD=A2=EF=BC=88=E5=AF=B9=E9=BD=90=E6=89=8B=E6=9C=BA?=
  =?UTF-8?q?=E7=AB=AF=203.11.2=EF=BC=89?=

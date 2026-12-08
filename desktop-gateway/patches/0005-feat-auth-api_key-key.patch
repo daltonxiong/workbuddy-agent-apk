@@ -1,7 +1,7 @@
 From 0a5a36bfffeadb447054269c5f0361044f82a568 Mon Sep 17 00:00:00 2001
 From: desktop port <port@local>
 Date: Tue, 8 Dec 2026 23:19:05 +0800
-Subject: [PATCH 5/7] =?UTF-8?q?feat(auth):=20=E6=9C=AC=E6=9C=BA=E5=85=8D?=
+Subject: [PATCH 5/9] =?UTF-8?q?feat(auth):=20=E6=9C=AC=E6=9C=BA=E5=85=8D?=
  =?UTF-8?q?=20api=5Fkey=EF=BC=88=E5=8F=AF=E9=80=89=EF=BC=89+=20=E9=9D=A2?=
  =?UTF-8?q?=E6=9D=BF=20#key=20=E4=B8=80=E6=AC=A1=E6=80=A7=E7=99=BB?=
  =?UTF-8?q?=E5=BD=95?=

@@ -1,0 +1,244 @@
+From 6d3d51a1990f20545ed2322089bf9ebef7cd78fb Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 23:58:43 +0800
+Subject: [PATCH 8/9] =?UTF-8?q?feat:=20=E5=8D=95=E5=AE=9E=E4=BE=8B?=
+ =?UTF-8?q?=E7=BA=A6=E6=9D=9F=E2=80=94=E2=80=94=E5=90=8C=E4=B8=80=E8=B4=A6?=
+ =?UTF-8?q?=E5=8F=B7=E6=B1=A0=E5=8F=AA=E5=85=81=E8=AE=B8=E4=B8=80=E4=B8=AA?=
+ =?UTF-8?q?=E7=BD=91=E5=85=B3=EF=BC=8C=E5=90=8C=E4=B8=80=E6=97=B6=E5=88=BB?=
+ =?UTF-8?q?=E5=8F=AA=E5=85=81=E8=AE=B8=E4=B8=80=E4=B8=AA=E6=8E=A7=E5=88=B6?=
+ =?UTF-8?q?=E5=8F=B0=E7=AA=97=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+重复启动是真实危害而非洁癖：同一份 auths/ + state.json 被两个网关同时打开时，两边各跑
+签到/保活/余额刷新、各刷 token、各选号，上游看到同一账号两个出口 IP 并发，风控面翻倍；
+本地还会互相覆盖 state.json。
+
+- 进程级（lock_windows.go / lock_other.go）：启动时以「独占句柄」打开
+  <state 目录>/.wb2api.lock（Windows share=0 / Unix flock LOCK_EX|LOCK_NB），
+  第二个实例 fail fast：单实例检查失败：另一个网关实例正在使用同一账号池。
+  粒度是账号池目录——不同目录（不同账号集）仍允许并行；端口冲突只是后果之一。
+- 外壳级（ui_windows.go）：命名互斥体 Global\WorkBuddyGatewayLauncher 防重复开窗，
+  第二个进程把已有窗口唤到前台后静默退出；
+- 启动按钮前置检查：端口上已有网关应答 /healthz 时直接拒绝，并提示改 listen 或先停旧的。
+---
+ cmd/server/lock_other.go   | 40 ++++++++++++++++++++++++++
+ cmd/server/lock_windows.go | 57 ++++++++++++++++++++++++++++++++++++++
+ cmd/server/main.go         |  7 +++++
+ cmd/server/ui_windows.go   | 55 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 159 insertions(+)
+ create mode 100644 cmd/server/lock_other.go
+ create mode 100644 cmd/server/lock_windows.go
+
+diff --git a/cmd/server/lock_other.go b/cmd/server/lock_other.go
+new file mode 100644
+index 0000000..5ed2cf2
+--- /dev/null
++++ b/cmd/server/lock_other.go
+@@ -0,0 +1,40 @@
++//go:build !windows
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++	"time"
++)
++
++// instanceLock 账号池级单实例锁（类 Unix：flock 非阻塞独占）。
++// 语义与 Windows 版一致，见 lock_windows.go 的说明。
++type instanceLock struct{ f *os.File }
++
++func acquireInstanceLock(dir string) (*instanceLock, error) {
++	if err := os.MkdirAll(dir, 0o750); err != nil {
++		return nil, fmt.Errorf("创建数据目录 %s: %w", dir, err)
++	}
++	path := filepath.Join(dir, ".wb2api.lock")
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, fmt.Errorf("打开锁文件 %s: %w", path, err)
++	}
++	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
++		_ = f.Close()
++		return nil, fmt.Errorf("另一个网关实例正在使用同一账号池（%s 已被占用）", path)
++	}
++	_ = f.Truncate(0)
++	_, _ = f.WriteString(fmt.Sprintf("pid=%d started=%s\n", os.Getpid(), time.Now().Format(time.RFC3339)))
++	return &instanceLock{f: f}, nil
++}
++
++func (l *instanceLock) Release() {
++	if l != nil && l.f != nil {
++		_ = l.f.Close()
++		l.f = nil
++	}
++}
+diff --git a/cmd/server/lock_windows.go b/cmd/server/lock_windows.go
+new file mode 100644
+index 0000000..8e8f8ec
+--- /dev/null
++++ b/cmd/server/lock_windows.go
+@@ -0,0 +1,57 @@
++//go:build windows
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++	"time"
++)
++
++// instanceLock 账号池级单实例锁（Windows：独占打开锁文件，不共享读写）。
++//
++// 为什么需要：同一份 auths/ + state.json 被两个网关同时打开时，两边各自调度
++// （签到 / 保活 / 余额刷新）、各自刷新 token、各自选号——上游看到同一账号两个出口 IP
++// 并发请求，风控面直接翻倍；本地还会互相覆盖 state.json。这里在进程启动时用
++// 「独占句柄」把账号池目录锁住：第二个实例打不开锁文件，直接 fail fast。
++//
++// 粒度是**账号池目录**而不是端口：两个实例监听不同端口但共用 auths/ 同样有害，
++// 端口冲突只是其后果之一。反过来，不同目录（不同账号集）的实例是允许的。
++type instanceLock struct{ f *os.File }
++
++func acquireInstanceLock(dir string) (*instanceLock, error) {
++	if err := os.MkdirAll(dir, 0o750); err != nil {
++		return nil, fmt.Errorf("创建数据目录 %s: %w", dir, err)
++	}
++	path := filepath.Join(dir, ".wb2api.lock")
++	p, err := syscall.UTF16PtrFromString(path)
++	if err != nil {
++		return nil, err
++	}
++	// share=0：任何其它进程（包括同目录下的第二个网关）都无法同时打开这个文件。
++	h, err := syscall.CreateFile(p,
++		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
++		0,
++		nil, syscall.OPEN_ALWAYS, syscall.FILE_ATTRIBUTE_NORMAL, 0)
++	if err != nil {
++		// Windows 没有导出 ERROR_SHARING_VIOLATION 常量，数值是 32。
++		if errno, ok := err.(syscall.Errno); ok && errno == 32 {
++			return nil, fmt.Errorf("另一个网关实例正在使用同一账号池（%s 已被占用）", path)
++		}
++		return nil, fmt.Errorf("打开锁文件 %s: %w", path, err)
++	}
++	f := os.NewFile(uintptr(h), path)
++	_ = f.Truncate(0)
++	_, _ = f.WriteString(fmt.Sprintf("pid=%d started=%s\n", os.Getpid(), time.Now().Format(time.RFC3339)))
++	return &instanceLock{f: f}, nil
++}
++
++// Release 关闭句柄即释放锁（进程退出时系统也会自动释放，无需手工清理错误残留）。
++func (l *instanceLock) Release() {
++	if l != nil && l.f != nil {
++		_ = l.f.Close()
++		l.f = nil
++	}
++}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index e8f0ae5..6b8847c 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -82,6 +82,13 @@ func main() {
+ 		}
+ 	}
+ 
++	// 单实例：同一账号池目录只允许一个网关进程（详见 lock_windows.go）。
++	// 必须在读 auths / 起调度器之前拿到——否则第二个实例已经先刷新过一轮 token 了。
++	instLock, lockErr := acquireInstanceLock(filepath.Dir(cfg.StateFile))
++	if lockErr != nil {
++		log.Fatalf("单实例检查失败：%v", lockErr)
++	}
++	defer instLock.Release()
+ 	auths, err := auth.LoadDir(cfg.AuthDir)
+ 	if err != nil {
+ 		log.Fatalf("load auths: %v", err)
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+index 46643e1..355b755 100644
+--- a/cmd/server/ui_windows.go
++++ b/cmd/server/ui_windows.go
+@@ -69,6 +69,9 @@ var (
+ 	procShellExecuteW   = shell32.NewProc("ShellExecuteW")
+ 
+ 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
++	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
++	procEnumWindows      = user32.NewProc("EnumWindows")
++	procGetClassNameW    = user32.NewProc("GetClassNameW")
+ 	procOpenClipboard    = user32.NewProc("OpenClipboard")
+ 	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
+ 	procSetClipboardData = user32.NewProc("SetClipboardData")
+@@ -265,6 +268,11 @@ func (s *uiState) startGateway() {
+ 	if s.running() {
+ 		return
+ 	}
++	// 端口上已经有网关在应答（可能是上一次没退干净的、或另一个目录的实例）→ 不再拉第二个。
++	if gatewayAlreadyRunning(ui.listen) {
++		ui.appendLog("[ui] 127.0.0.1 上已有网关在运行（端口被占用），不重复启动。先停掉那个，或改 config.json 的 listen。")
++		return
++	}
+ 	exe, err := os.Executable()
+ 	if err != nil {
+ 		ui.appendLog("[ui] 取自身路径失败：" + err.Error())
+@@ -641,6 +649,19 @@ func runUI(cfgPath string) {
+ 	runtime.LockOSThread()
+ 	defer runtime.UnlockOSThread()
+ 
++	// 单实例：同名互斥体已存在 = 已经有一个外壳在跑 → 把它唤到前台，然后静默退出。
++	// 否则用户双击两次会开出两个窗口、两个「启动网关」按钮，各拉一个子进程。
++	if h, _, e := procCreateMutexW.Call(0, 0, u16ptr("Global\\WorkBuddyGatewayLauncher")); h == 0 {
++		msgBox("初始化互斥体失败：" + e.Error())
++		return
++	} else if e == syscall.Errno(183) { // ERROR_ALREADY_EXISTS
++		if w := findLauncherWindow(); w != 0 {
++			procShowWindow.Call(w, swRestore)
++			procShowWindow.Call(w, swShow)
++			procSetForegroundWin.Call(w)
++		}
++		return
++	}
+ 	procSetProcessDPIAware.Call()
+ 
+ 	ui.cfgPath = cfgPath
+@@ -780,3 +801,37 @@ func setClipboardText(hwnd uintptr, text string) bool {
+ 	procCloseClipboard.Call()
+ 	return ok != 0
+ }
++
++// findLauncherWindow 找已存在的控制台窗口（按我们注册的窗口类名）。
++func findLauncherWindow() uintptr {
++	var found uintptr
++	cb := syscall.NewCallback(func(h, _ uintptr) uintptr {
++		var buf [128]uint16
++		n, _, _ := procGetClassNameW.Call(h, uintptr(unsafe.Pointer(&buf[0])), 128)
++		if n > 0 && syscall.UTF16ToString(buf[:int(n)]) == trayClass {
++			found = h
++			return 0 // 停止枚举
++		}
++		return 1
++	})
++	keepAliveCallbacks = append(keepAliveCallbacks, cb)
++	procEnumWindows.Call(cb, 0)
++	return found
++}
++
++// gatewayAlreadyRunning 端口上是否已有一个网关在应答（/healthz 无论 200/503 都算）。
++func gatewayAlreadyRunning(listen string) bool {
++	port := "7863"
++	if i := strings.LastIndex(listen, ":"); i >= 0 && i+1 < len(listen) {
++		port = listen[i+1:]
++	}
++	c := http.Client{Timeout: 800 * time.Millisecond}
++	resp, err := c.Get("http://127.0.0.1:" + port + "/healthz")
++	if err != nil {
++		return false
++	}
++	_ = resp.Body.Close()
++	return true
++}
++
++var keepAliveCallbacks []uintptr

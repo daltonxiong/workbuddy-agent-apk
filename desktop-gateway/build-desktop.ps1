@@ -124,10 +124,39 @@ try {
 
     $uiExe = Join-Path $OutDir 'wb2api-ui.exe'
     if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        # exe 的**文件图标**需要资源对象（.syso）；窗口/托盘图标来自 go:embed 的 icon.ico，
+        # 没有 rsrc 也能编，只是资源管理器里显示默认图标。
+        $ico = Join-Path $srcCopy 'cmd\server\icon.ico'
+        $syso = Join-Path $srcCopy 'cmd\server\rsrc_windows_amd64.syso'
+        $rsrc = $null
+        if (Get-Command rsrc -ErrorAction SilentlyContinue) {
+            $rsrc = (Get-Command rsrc).Source
+        } else {
+            $oldBin = $env:GOBIN
+            try {
+                $env:GOBIN = Join-Path $OutDir 'tools'
+                New-Item -ItemType Directory -Force $env:GOBIN | Out-Null
+                go install github.com/akavel/rsrc@latest 2>$null | Out-Null
+                $cand = Join-Path $env:GOBIN 'rsrc.exe'
+                if (Test-Path $cand) { $rsrc = $cand }
+            } catch { } finally { $env:GOBIN = $oldBin }
+        }
+        if ($rsrc -and (Test-Path $ico)) {
+            Write-Host "生成图标资源：$syso" -ForegroundColor Cyan
+            & $rsrc -ico $ico -o $syso
+        } elseif (-not (Test-Path $ico)) {
+            Write-Warning '缺少 cmd\server\icon.ico，跳过图标资源'
+        } else {
+            Write-Warning '没找到/装不上 rsrc：exe 文件图标用系统默认（窗口与托盘图标不受影响）'
+        }
+
         Write-Host "构建 $uiExe（图形外壳：无控制台窗口）" -ForegroundColor Cyan
         # -H windowsgui：双击不出黑窗口；关窗只是收进托盘，网关子进程继续跑。
         go build -trimpath -ldflags '-H windowsgui' -o $uiExe ./cmd/server
-        if ($LASTEXITCODE -ne 0) { throw 'go build（图形外壳版）失败' }
+        $uiOK = $LASTEXITCODE -eq 0
+        # .syso 会参与该包所有平台的构建，用完即删，避免影响 GOOS=linux 交叉编译。
+        if (Test-Path $syso) { Remove-Item $syso -Force }
+        if (-not $uiOK) { throw 'go build（图形外壳版）失败' }
     }
 
     # 溯源：把基线提交 + 补丁清单记进构建产物说明（exe 内嵌 buildinfo 无 VCS 时不带这些）。
