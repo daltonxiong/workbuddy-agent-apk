@@ -116,10 +116,19 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "测试失败，详见 $(Join-Path $OutDir 'test.log')" }
     }
 
+    # 两个产物：控制台版（脚本/服务托管用）+ 图形外壳版（双击即用，无黑窗口）。
     $exe = Join-Path $OutDir 'wb2api-panel.exe'
-    Write-Host "构建 $exe" -ForegroundColor Cyan
+    Write-Host "构建 $exe（控制台模式）" -ForegroundColor Cyan
     go build -trimpath -o $exe ./cmd/server
-    if ($LASTEXITCODE -ne 0) { throw 'go build 失败' }
+    if ($LASTEXITCODE -ne 0) { throw 'go build（控制台版）失败' }
+
+    $uiExe = Join-Path $OutDir 'wb2api-ui.exe'
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        Write-Host "构建 $uiExe（图形外壳：无控制台窗口）" -ForegroundColor Cyan
+        # -H windowsgui：双击不出黑窗口；关窗只是收进托盘，网关子进程继续跑。
+        go build -trimpath -ldflags '-H windowsgui' -o $uiExe ./cmd/server
+        if ($LASTEXITCODE -ne 0) { throw 'go build（图形外壳版）失败' }
+    }
 
     # 溯源：把基线提交 + 补丁清单记进构建产物说明（exe 内嵌 buildinfo 无 VCS 时不带这些）。
     $manifest = @(
@@ -128,11 +137,12 @@ try {
         "built_at : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
         "go       : $(& go version)"
         "binary   : wb2api-panel.exe ($([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB)"
+        if (Test-Path $uiExe) { "ui       : wb2api-ui.exe ($([math]::Round((Get-Item $uiExe).Length / 1MB, 1)) MB)" }
     )
     $manifest | Set-Content -LiteralPath (Join-Path $OutDir 'BUILD-INFO.txt') -Encoding utf8
     $manifest | ForEach-Object { Write-Host "  $_" }
     Write-Host "完成：$exe" -ForegroundColor Green
-    Write-Host "下一步：pwsh .\verify-desktop.ps1 -LocalUrl http://127.0.0.1:7863 -LocalKey <key> -PhoneUrl <手机> -PhoneKey <key>" -ForegroundColor Green
+    Write-Host "双击 $uiExe 即图形界面；或 pwsh .\verify-desktop.ps1 -LocalUrl ... -PhoneUrl ... 做契约比对" -ForegroundColor Green
 }
 finally {
     Pop-Location

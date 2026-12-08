@@ -1,0 +1,226 @@
+From 0a5a36bfffeadb447054269c5f0361044f82a568 Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 23:19:05 +0800
+Subject: [PATCH 5/6] =?UTF-8?q?feat(auth):=20=E6=9C=AC=E6=9C=BA=E5=85=8D?=
+ =?UTF-8?q?=20api=5Fkey=EF=BC=88=E5=8F=AF=E9=80=89=EF=BC=89+=20=E9=9D=A2?=
+ =?UTF-8?q?=E6=9D=BF=20#key=20=E4=B8=80=E6=AC=A1=E6=80=A7=E7=99=BB?=
+ =?UTF-8?q?=E5=BD=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+桌面场景的两处便利，都不改变默认安全姿态：
+
+1) config allow_localhost_no_key（缺省 false）：回环地址访问 /panel/api/* 与 /v1/*
+   时免 api_key。两条边界硬编码在 httpauth.AllowLoopbackNoAuth 里：
+   - 带 Authorization 头就不豁免（否则密钥写错也会放行，用户永远发现不了）；
+   - 带 X-Forwarded-For / X-Real-IP / Forwarded 就不算本机（同机反代回源会把
+     RemoteAddr 变成回环，不设这道闸这个开关就等于全网免鉴权）。
+2) 面板支持 #key=<api_key> 一次性登录：存进 localStorage 后立刻
+   history.replaceState 抹掉 hash，明文密钥不留在地址栏/历史/截图里。
+   桌面外壳的「打开面板」用它做到点一下直接进面板，不用手抄 key。
+---
+ cmd/server/config.go               | 12 +++++++----
+ internal/httpauth/httpauth.go      | 30 +++++++++++++++++++++++++++
+ internal/httpauth/loopback_test.go | 33 ++++++++++++++++++++++++++++++
+ internal/panel/app.js              |  9 ++++++++
+ internal/panel/panel.go            | 13 +++++++-----
+ internal/server/handler.go         | 12 ++++++-----
+ 6 files changed, 95 insertions(+), 14 deletions(-)
+ create mode 100644 internal/httpauth/loopback_test.go
+
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index a3415c5..1c352aa 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -18,10 +18,14 @@ import (
+ 
+ // Config 顶层配置。
+ type Config struct {
+-	Listen    string `json:"listen"`     // ":7863"
+-	APIKey    string `json:"api_key"`    // 空 = 不鉴权
+-	AuthDir   string `json:"auth_dir"`   // ./auths
+-	StateFile string `json:"state_file"` // ./data/state.json
++	Listen string `json:"listen"`  // ":7863"
++	APIKey string `json:"api_key"` // 空 = 不鉴权
++	// AllowLocalhostNoKey 本机（回环地址、且请求不带转发头）访问 /panel/* 与 /v1/* 时
++	// 免 api_key。缺省 false（不改变默认安全姿态）：桌面外壳会显示 key 并支持一键打开
++	// 带 #key= 的面板，通常不需要打开这个开关。
++	AllowLocalhostNoKey bool   `json:"allow_localhost_no_key"`
++	AuthDir             string `json:"auth_dir"`   // ./auths
++	StateFile           string `json:"state_file"` // ./data/state.json
+ 	// DNSServers 出站解析用的 DNS 服务器（空 = 系统解析器）；也可用 WB2A_DNS 覆盖。
+ 	// Android/magisk 模块里没有 /etc/resolv.conf，必须显式指定，否则解析全落本机 :53。
+ 	DNSServers []string `json:"dns_servers,omitempty"`
+diff --git a/internal/httpauth/httpauth.go b/internal/httpauth/httpauth.go
+index b1a7fc3..0576d2a 100644
+--- a/internal/httpauth/httpauth.go
++++ b/internal/httpauth/httpauth.go
+@@ -8,6 +8,7 @@ package httpauth
+ import (
+ 	"crypto/sha256"
+ 	"crypto/subtle"
++	"net"
+ 	"net/http"
+ 	"strings"
+ )
+@@ -41,3 +42,32 @@ func digest(s string) []byte {
+ 	sum := sha256.Sum256([]byte(s))
+ 	return sum[:]
+ }
++
++// AllowLoopbackNoAuth 判断请求是否来自本机回环（127.0.0.0/8、::1）。
++//
++// 用途：面板外壳/本机浏览器访问时免填 api_key（config allow_localhost_no_key）。
++// 安全边界一：**带了 Authorization 头就不再豁免**——否则密钥写错也会被放行，
++// 使用者永远发现不了自己填错了（真机实测踩过）。
++// 安全边界二：**带任何转发头的请求一律不算本机**——同机反代（nginx/caddy 回源到
++// 127.0.0.1）会把 RemoteAddr 变成回环地址，若不复核转发头，这个便利口子就会
++// 被放大成"全网免鉴权"。
++func AllowLoopbackNoAuth(r *http.Request) bool {
++	if r == nil {
++		return false
++	}
++	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
++		return false
++	}
++	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP"} {
++		if strings.TrimSpace(r.Header.Get(h)) != "" {
++			return false
++		}
++	}
++	host := r.RemoteAddr
++	if h, _, err := net.SplitHostPort(host); err == nil {
++		host = h
++	}
++	host = strings.Trim(host, "[]")
++	ip := net.ParseIP(host)
++	return ip != nil && ip.IsLoopback()
++}
+diff --git a/internal/httpauth/loopback_test.go b/internal/httpauth/loopback_test.go
+new file mode 100644
+index 0000000..b64cfb8
+--- /dev/null
++++ b/internal/httpauth/loopback_test.go
+@@ -0,0 +1,33 @@
++package httpauth
++
++import (
++	"net/http/httptest"
++	"testing"
++)
++
++// TestAllowLoopbackNoAuth 本机免鉴权的三条边界：回环 + 无 Authorization + 无转发头。
++func TestAllowLoopbackNoAuth(t *testing.T) {
++	cases := []struct {
++		name   string
++		remote string
++		header map[string]string
++		want   bool
++	}{
++		{"回环无头", "127.0.0.1:5000", nil, true},
++		{"ipv6 回环", "[::1]:5000", nil, true},
++		{"局域网", "192.168.1.9:5000", nil, false},
++		{"回环但带错误 key", "127.0.0.1:5000", map[string]string{"Authorization": "Bearer wrong"}, false},
++		{"回环但带 xff（反代回源）", "127.0.0.1:5000", map[string]string{"X-Forwarded-For": "1.2.3.4"}, false},
++		{"回环但带 x-real-ip", "127.0.0.1:5000", map[string]string{"X-Real-IP": "1.2.3.4"}, false},
++	}
++	for _, c := range cases {
++		r := httptest.NewRequest("GET", "/panel/api/overview", nil)
++		r.RemoteAddr = c.remote
++		for k, v := range c.header {
++			r.Header.Set(k, v)
++		}
++		if got := AllowLoopbackNoAuth(r); got != c.want {
++			t.Errorf("%s: got %v want %v", c.name, got, c.want)
++		}
++	}
++}
+diff --git a/internal/panel/app.js b/internal/panel/app.js
+index e5e8d52..899a02e 100644
+--- a/internal/panel/app.js
++++ b/internal/panel/app.js
+@@ -21,6 +21,15 @@ let reqRangeState = null; // 请求记录的时间范围（用量页的见 trang
+ 
+ const $ = id => document.getElementById(id);
+ 
++/* 一次性登录：#key=<api_key>（桌面外壳「打开面板」用，省掉手填密钥）。
++   存进 localStorage 后立刻把 hash 抹掉——明文密钥不该留在地址栏、浏览器历史或截图里。 */
++(function () {
++  const m = /(?:^|[#&])key=([^&]+)/.exec(location.hash || '');
++  if (!m) return;
++  try { localStorage.setItem(LS_KEY, decodeURIComponent(m[1])); } catch (e) { /* 隐私模式忽略 */ }
++  history.replaceState(null, '', location.pathname + location.search);
++})();
++
+ /* ── 主题 ─────────────────────────────────────────────────────────── */
+ /* 两态翻转（浅/深），首次访问跟随系统偏好；点击总是切换可见外观，符合直觉。 */
+ function effTheme() {
+diff --git a/internal/panel/panel.go b/internal/panel/panel.go
+index e85483c..f8b7af9 100644
+--- a/internal/panel/panel.go
++++ b/internal/panel/panel.go
+@@ -39,8 +39,11 @@ type Config struct {
+ 	Scheduler *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
+ 	AuthDir   string               // OAuth 登录完成后凭证落盘目录
+ 	APIKey    string               // 空 = 不鉴权（与主服务同语义）；与 Live 同时给出时 Live 优先
+-	RedisMode string               // "upstash" / "noop"，仅观测透出
+-	Version   string               // 面板版本号（展示用）
++	// AllowLocalhostNoKey 本机（回环、且无转发头）访问 /panel/api/* 时免 api_key。
++	// 供桌面外壳「打开面板」直达；默认 false，config allow_localhost_no_key 打开。
++	AllowLocalhostNoKey bool
++	RedisMode           string // "upstash" / "noop"，仅观测透出
++	Version             string // 面板版本号（展示用）
+ 
+ 	// Live 运行期可变配置（在线改配置立即生效）。
+ 	Live *livecfg.Holder
+@@ -214,7 +217,7 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ // 即用新值（无需重启）。
+ func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+-		if !httpauth.VerifyBearer(r, p.apiKey()) {
++		if !httpauth.VerifyBearer(r, p.apiKey()) && !(p.cfg.AllowLocalhostNoKey && httpauth.AllowLoopbackNoAuth(r)) {
+ 			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+ 			return
+ 		}
+@@ -282,8 +285,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
+ 		"model_locks": p.cfg.Pool.ModelLockView(),
+ 		// 到期提醒快照的节奏与年龄：界面轮询是 5 秒级，但卡片数据只随余额后台刷新
+ 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
+-		"balance_refresh_sec":    p.balanceRefreshSec(),
+-		"balance_refreshed_at":   p.balanceRefreshedAt(),
++		"balance_refresh_sec":  p.balanceRefreshSec(),
++		"balance_refreshed_at": p.balanceRefreshedAt(),
+ 	})
+ }
+ 
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 814c1cc..187d518 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -30,10 +30,12 @@ import (
+ 
+ // Config handler 依赖。
+ type Config struct {
+-	Pool      *pool.Pool
+-	Upstream  *upstream.Client
+-	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
+-	MaxRotate int    // 单请求最多换号次数，默认 3
++	Pool     *pool.Pool
++	Upstream *upstream.Client
++	APIKey   string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
++	// AllowLocalhostNoKey 本机（回环、且无转发头）访问 /v1/* 与 /status 时免 api_key。
++	AllowLocalhostNoKey bool
++	MaxRotate           int // 单请求最多换号次数，默认 3
+ 	// Session 会话粘性路由器（可选；nil = 关闭粘性，纯 Pick 轮换）。
+ 	Session *session.Router
+ 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
+@@ -204,7 +206,7 @@ func isSearchPath(path string) bool {
+ 
+ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+-		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {
++		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) && !(h.cfg.AllowLocalhostNoKey && httpauth.AllowLoopbackNoAuth(r)) {
+ 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+ 			return
+ 		}

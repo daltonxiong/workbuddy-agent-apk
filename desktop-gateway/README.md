@@ -15,7 +15,7 @@
 - 补丁能一眼看出**改了手机端的哪些行为**，出问题能逐条回退；
 - 上游源码在 GitHub 与本地都可得，`build-desktop.ps1` 会自动取基线校验并打补丁。
 
-## 四个补丁（对应手机端 CHANGELOG 条目）
+## 六个补丁（前四个对齐手机端 CHANGELOG，后两个是桌面端外壳）
 
 | 补丁 | 手机端来源 | 内容 |
 |---|---|---|
@@ -23,6 +23,8 @@
 | `0002` 导入兼容 | 3.11.2 | `import/cockpit` 新增 `parseImportAccounts`：兼容 cockpit 扁平数组、面板单账号对象、面板批量嵌套数组；`expiresAt` 秒→毫秒归一；`realm` / `enterpriseId` / `device_token` 落盘；导入循环显式 realm 优先 |
 | `0003` DSH 指纹改写 | 3.10.2 / 3.11.1 | `sanitizeRewrites` 增加四条最小改写（`running on`→`running within`、`via …Web GUI`→`through`、`that means this GUI`→`which means`、`Relative paths resolve from`→`against`），预检串同步扩充。上游按整段逐字拦截，改一个词即不再命中，语义不变 |
 | `0004` 取证落盘 | 3.10.2 | `ErrContentBlocked` 时把出站 body 原样落到 `<state 同目录>/content-blocks/`（单份 ≤8 MiB、留 20 份，文件名带纳秒保证按名排序=按时间排序）；新增 `logging.content_block_dump_enabled/_max_mb/_keep`（缺省 true/8/20，改动需重启） |
+| `0005` 本机免密 / 一键登录 | 桌面端新增 | `allow_localhost_no_key`（缺省 false，边界见下节）+ 面板支持 `#key=` 一次性登录 |
+| `0006` 图形外壳 | 桌面端新增 | `wb2api-ui.exe`：窗口启停网关、状态、日志、托盘、API Key 显示/复制、一键打开面板 |
 
 `0003` 只改「不被误拦」，`0004` 只负责「万一又被拦，留下可二分的现场」——两者配套才等于手机端
 那套防误报机制（手机端另有离线工具 `cmd/fingerprint-probe -body-file … -bisect`，本目录未包含）。
@@ -44,6 +46,43 @@ pwsh .\verify-desktop.ps1 -LocalUrl http://127.0.0.1:7863 -LocalKey <本机api_k
 产物是单文件 `wb2api-panel.exe`（Windows；其它平台直接 `go build ./cmd/server`）。
 首次运行会在当前目录生成推荐配置，按上游文档改 `listen` / `api_key` / `auth_dir` 即可。
 
+## 图形外壳：`wb2api-ui.exe`
+
+控制台版一关窗口进程就没了，而网关是常驻服务（签到 / 保活 / 余额刷新）。`build-desktop.ps1`
+会额外产出 `wb2api-ui.exe`（`-H windowsgui`，双击不出黑窗口），它是同一份代码的 Windows 外壳：
+
+| 能力 | 说明 |
+|---|---|
+| 启动 / 停止网关 | 网关作为**隐藏子进程**跑（自身 exe + `-config`，`CREATE_NO_WINDOW`），与命令行启动同一份配置、同一个工作目录 |
+| 状态 | 每 2s 轮询 `/healthz`：运行中 / 已停止、可用账号数、监听地址、运行时长 |
+| 日志 | 最近 200 行实时显示，同时写入 `gateway.log` |
+| 最小化 / 关窗 | 都只**收进托盘**（关窗不杀网关）；托盘右键：显示 / 启动 / 停止 / 退出 |
+| API Key | 界面上直接显示（只读、可选中）+「复制」按钮，不用再去翻 config.json |
+| 打开面板 | 浏览器打开 `/panel/#key=<api_key>`，**点一下直接进面板**，不弹密钥框 |
+
+启动方式：双击 `wb2api-ui.exe`；或 `wb2api-ui.exe -ui -config <path>`。
+带任何其它参数（如 `-config`）时仍是命令行模式，脚本/服务托管不受影响。
+
+> 实现注记：`runUI` 里必须 `runtime.LockOSThread()` —— Win32 的窗口创建、`SetTimer` 与消息循环
+> 要在同一条 OS 线程上，否则症状是「窗口出来了但鼠标键盘全无反应」（调试时实测复现过）。
+
+## 本机免 api_key（可选）
+
+不想用 key 也能在**同一台机器**上访问面板/接口时，把配置打开：
+
+```json
+{ "api_key": "你的key", "allow_localhost_no_key": true }
+```
+
+两条边界是硬编码的（`httpauth.AllowLoopbackNoAuth`），防止顺手把口子开大：
+
+- **带了 `Authorization` 头就不豁免** —— 否则 key 写错也会被放行，用户永远不知道自己填错了；
+- **带 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` / `CF-Connecting-IP` 就不算本机** ——
+  同机反代（nginx/caddy 回源 127.0.0.1）会把 RemoteAddr 变成回环，不设这道闸等于全网免鉴权。
+
+不改这个开关也能正常用：图形外壳会显示 key 并支持 `#key=` 一键登录。
+面板侧的一次性登录：URL 里带 `#key=<api_key>` 即可，前端存进 localStorage 后立刻
+`history.replaceState` 抹掉 hash（明文密钥不留在地址栏 / 历史 / 截图里）。
 ## 实测对齐（2026-12-08，对 `192.168.1.4:7863` 逐项核对）
 
 | 项 | 手机端 | 本补丁集 |

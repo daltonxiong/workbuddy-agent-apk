@@ -1,0 +1,910 @@
+From bf615c68f705d1132e321dffc0798cc65feffee5 Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 8 Dec 2026 23:19:06 +0800
+Subject: [PATCH 6/6] =?UTF-8?q?feat(ui):=20Windows=20=E5=9B=BE=E5=BD=A2?=
+ =?UTF-8?q?=E5=A4=96=E5=A3=B3=E2=80=94=E2=80=94=E7=AA=97=E5=8F=A3=E5=90=AF?=
+ =?UTF-8?q?=E5=81=9C=E7=BD=91=E5=85=B3=E3=80=81=E7=8A=B6=E6=80=81=E3=80=81?=
+ =?UTF-8?q?=E6=97=A5=E5=BF=97=E3=80=81=E6=89=98=E7=9B=98=E3=80=81API=20Key?=
+ =?UTF-8?q?=20=E4=B8=80=E9=94=AE=E5=A4=8D=E5=88=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+命令行版一关窗口网关就没了，而它本质是常驻服务（签到/保活/余额刷新）。这个外壳：
+
+- 网关以**隐藏子进程**运行（自身 exe + -config，CREATE_NO_WINDOW），关窗/最小化只收进托盘，
+  行为与命令行启动完全一致（同一份配置、同一个工作目录）；
+- 窗口显示状态（运行中/已停止、健康账号数、端口、运行时长）+ 最近 200 行日志
+  （同时落 gateway.log）+ 启动/停止/打开面板/隐藏到托盘；
+- 托盘图标右键：显示/启动/停止/退出；退出时才停子进程；
+- 直接显示 API Key（只读，可选中）并提供「复制」；「打开面板」带上
+  #key= 自动登录（配合 app.js 的 hash 登录）；
+- -ui 标志启用；Windows 上不带任何参数双击即进 UI，命令行模式（脚本/systemd 场景）
+  照旧用 -config 启动，非 Windows 平台本文件不参与编译（ui_other.go 给空实现）；
+- 关键实现细节：runUI 里 runtime.LockOSThread——Win32 的窗口创建、SetTimer 与消息循环
+  必须在同一条 OS 线程，否则症状是「窗口出来了但鼠标键盘全无反应」（已实测复现并修复）。
+---
+ cmd/server/main.go       |  61 ++--
+ cmd/server/ui_other.go   |  16 +
+ cmd/server/ui_windows.go | 754 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 806 insertions(+), 25 deletions(-)
+ create mode 100644 cmd/server/ui_other.go
+ create mode 100644 cmd/server/ui_windows.go
+
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index b1c3657..a10d744 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -50,8 +50,15 @@ func stateSibling(stateFile, name string) string {
+ 
+ func main() {
+ 	cfgPath := flag.String("config", "config.json", "配置文件路径（默认当前目录 config.json；不存在时自动生成推荐配置）")
++	// -ui：Windows 图形外壳（窗口里启停网关、最小化到托盘）。不带任何参数双击时默认也走它。
++	showUI := flag.Bool("ui", defaultUI(), "启动图形界面（Windows）：窗口里启停网关，最小化到托盘；网关作为隐藏子进程运行")
+ 	flag.Parse()
+ 
++	if *showUI {
++		runUI(*cfgPath)
++		return
++	}
++
+ 	cfg, err := Load(*cfgPath)
+ 	if err != nil {
+ 		// errors.Is 才能看穿 Load 里 fmt.Errorf("%w") 的包装；os.IsNotExist 不行。
+@@ -294,17 +301,18 @@ func main() {
+ 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
+ 
+ 	pn := panel.New(panel.Config{
+-		Pool:        p,
+-		Usage:       rec,
+-		RequestLog:  requestLog,
+-		Upstream:    up,
+-		Scheduler:   sch,
+-		AuthDir:     cfg.AuthDir,
+-		APIKey:      cfg.APIKey,
+-		RedisMode:   redisMode,
+-		StickyCount: sessCount,
+-		Version:     appVersion,
+-		Live:        live,
++		Pool:                p,
++		Usage:               rec,
++		RequestLog:          requestLog,
++		Upstream:            up,
++		Scheduler:           sch,
++		AuthDir:             cfg.AuthDir,
++		APIKey:              cfg.APIKey,
++		AllowLocalhostNoKey: cfg.AllowLocalhostNoKey,
++		RedisMode:           redisMode,
++		StickyCount:         sessCount,
++		Version:             appVersion,
++		Live:                live,
+ 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
+ 		// 与 state 文件同目录，缺省 data/output_probes.json。
+ 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
+@@ -342,20 +350,21 @@ func main() {
+ 	}
+ 
+ 	h := server.NewHandler(server.Config{
+-		Pool:         p,
+-		Upstream:     up,
+-		APIKey:       cfg.APIKey,
+-		Session:      sessRouter,
+-		StickyCount:  sessCount,
+-		RedisMode:    redisMode,
+-		SoftCooldown: cfg.SoftRateDur,
+-		Panel:        pn,
+-		Live:         live,
+-		Usage:        rec,
+-		RequestLog:   requestLog,
+-		ContentDump:  contentDump,
+-		PromptMode:   cfg.Prompt.Mode,
+-		PromptText:   cfg.PromptText,
++		Pool:                p,
++		Upstream:            up,
++		APIKey:              cfg.APIKey,
++		AllowLocalhostNoKey: cfg.AllowLocalhostNoKey,
++		Session:             sessRouter,
++		StickyCount:         sessCount,
++		RedisMode:           redisMode,
++		SoftCooldown:        cfg.SoftRateDur,
++		Panel:               pn,
++		Live:                live,
++		Usage:               rec,
++		RequestLog:          requestLog,
++		ContentDump:         contentDump,
++		PromptMode:          cfg.Prompt.Mode,
++		PromptText:          cfg.PromptText,
+ 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
+ 		// 裸用/测试路径拿到同一缺省值。
+ 		RecordClientInfo: cfg.Logging.RequestClientInfo,
+@@ -605,6 +614,8 @@ func restartRequiredFields(c *Config) []string {
+ 	// 取证落盘器在装配期按这三项构造（目录/上限/份数），运行期不再读取。
+ 	out = append(out, "logging.content_block_dump_enabled", "logging.content_block_dump_max_mb", "logging.content_block_dump_keep")
+ 	out = append(out, "server.read_timeout")
++	// allow_localhost_no_key 在装配期写进 panel/server 的 Config，运行期不再读取。
++	out = append(out, "allow_localhost_no_key")
+ 	return out
+ }
+ 
+diff --git a/cmd/server/ui_other.go b/cmd/server/ui_other.go
+new file mode 100644
+index 0000000..df5e372
+--- /dev/null
++++ b/cmd/server/ui_other.go
+@@ -0,0 +1,16 @@
++//go:build !windows
++
++package main
++
++import (
++	"fmt"
++	"os"
++)
++
++// defaultUI 非 Windows 平台没有图形外壳：始终按命令行模式运行。
++func defaultUI() bool { return false }
++
++// runUI 非 Windows 平台占位：-ui 只在 Windows 生效（Linux/macOS 请用 systemd/supervisor 托管）。
++func runUI(cfgPath string) {
++	fmt.Fprintln(os.Stderr, "-ui 仅支持 Windows：本平台按命令行模式运行（可用 systemd / supervisor 托管）")
++}
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+new file mode 100644
+index 0000000..f6a994e
+--- /dev/null
++++ b/cmd/server/ui_windows.go
+@@ -0,0 +1,754 @@
++//go:build windows
++
++// ui_windows.go 网关的 Windows 桌面外壳（单文件 Win32 GUI，零第三方依赖）。
++//
++// 为什么需要：网关本体是控制台程序，双击/命令行启动后是一个黑窗口，**关掉窗口进程就没了**，
++// 而它本质上是常驻服务（定时签到/保活/余额刷新）。这个外壳把"启停 + 状态 + 日志"做成窗口，
++// 关窗只是收进托盘，网关作为**隐藏子进程**继续跑。
++//
++// 设计取舍：
++//   - 不用 cgo / 不引第三方 GUI 库：直接 syscall 调 user32/shell32，`go build` 单文件产出，
++//     和 cmd/server 其余部分一样 CGO_ENABLED=0 可交叉编译（本文件仅 windows 构建）；
++//   - 网关以子进程方式跑（os.Executable() + -config），而不是把 server 塞进同进程：
++//     不必重构 main 的装配流程，崩溃隔离，停止=杀子进程，行为与命令行启动完全一致；
++//   - 子进程 CREATE_NO_WINDOW：不再有黑窗口，自然也不存在"关黑窗口导致网关退出"；
++//   - 状态每 2s 轮询 /healthz（与面板同源），日志通过管道收 stderr/stdout 并落 gateway.log。
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	neturl "net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++	"unsafe"
++)
++
++// ---------------------------------------------------------------- Win32 绑定
++
++var (
++	user32   = syscall.NewLazyDLL("user32.dll")
++	gdi32    = syscall.NewLazyDLL("gdi32.dll")
++	shell32  = syscall.NewLazyDLL("shell32.dll")
++	kernel32 = syscall.NewLazyDLL("kernel32.dll")
++
++	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
++	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
++	procDefWindowProcW     = user32.NewProc("DefWindowProcW")
++	procGetMessageW        = user32.NewProc("GetMessageW")
++	procTranslateMessage   = user32.NewProc("TranslateMessage")
++	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
++	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
++	procShowWindow         = user32.NewProc("ShowWindow")
++	procUpdateWindow       = user32.NewProc("UpdateWindow")
++	procSetWindowTextW     = user32.NewProc("SetWindowTextW")
++	procSendMessageW       = user32.NewProc("SendMessageW")
++	procLoadIconW          = user32.NewProc("LoadIconW")
++	procLoadCursorW        = user32.NewProc("LoadCursorW")
++	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
++	procAppendMenuW        = user32.NewProc("AppendMenuW")
++	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
++	procSetForegroundWin   = user32.NewProc("SetForegroundWindow")
++	procDestroyWindow      = user32.NewProc("DestroyWindow")
++	procSetTimer           = user32.NewProc("SetTimer")
++	procMsgBoxW            = user32.NewProc("MessageBoxW")
++	procGetCursorPos       = user32.NewProc("GetCursorPos")
++	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
++	procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
++
++	procShellNotifyIcon = shell32.NewProc("Shell_NotifyIconW")
++	procShellExecuteW   = shell32.NewProc("ShellExecuteW")
++
++	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
++	procOpenClipboard    = user32.NewProc("OpenClipboard")
++	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
++	procSetClipboardData = user32.NewProc("SetClipboardData")
++	procCloseClipboard   = user32.NewProc("CloseClipboard")
++	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
++	procGlobalLock       = kernel32.NewProc("GlobalLock")
++	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
++	pGetStockObject      = gdi32.NewProc("GetStockObject")
++)
++
++const (
++	wsOverlappedWindow = 0x00CF0000
++	wsChild            = 0x40000000
++	wsVisible          = 0x10000000
++	wsBorder           = 0x00800000
++	wsVScroll          = 0x00200000
++	wsCaption          = 0x00C00000
++	wsSysMenu          = 0x00080000
++	wsMinimizeBox      = 0x00020000
++	esMultiline        = 0x0004
++	esAutoVScroll      = 0x0040
++	esReadOnly         = 0x0800
++	bsPushButton       = 0x00000000
++	ssLeft             = 0x00000000
++	swHide             = 0
++	swShowNormal       = 1
++	swShow             = 5
++	swRestore          = 9
++	wmDestroy          = 0x0002
++	wmClose            = 0x0010
++	wmSetFont          = 0x0030
++	wmCommand          = 0x0111
++	wmTimer            = 0x0113
++	wmApp              = 0x8000
++	wmSysCommand       = 0x0112
++	scMinimize         = 0xF020
++	wmLButtonDblClk    = 0x0203
++	wmRButtonUp        = 0x0205
++	wmSetIcon          = 0x0080
++	nimAdd             = 0
++	nimDelete          = 2
++	nifMessage         = 0x1
++	nifIcon            = 0x2
++	nifTip             = 0x4
++	tpmLeftAlign       = 0x0000
++	tpmRightButton     = 0x0002
++	tpmBottomAlign     = 0x0020
++	mfString           = 0x0000
++	mfSeparator        = 0x0800
++	idiApplication     = 32512
++	idcArrow           = 32512
++	defaultGuiFont     = 17
++	createNoWindow     = 0x08000000
++)
++
++var (
++	idStatus     = uint16(101)
++	idDetail     = uint16(102)
++	idLog        = uint16(103)
++	idKey        = uint16(104)
++	idStart      = uint16(201)
++	idStop       = uint16(202)
++	idPanel      = uint16(203)
++	idHide       = uint16(204)
++	idCopy       = uint16(205)
++	trayCmdShow  = 1
++	trayCmdStart = 2
++	trayCmdStop  = 3
++	trayCmdExit  = 4
++	timerRefresh = 1
++	msgTray      = uint32(wmApp + 1)
++)
++
++type point struct{ X, Y int32 }
++
++type msgT struct {
++	Hwnd    uintptr
++	Message uint32
++	WParam  uintptr
++	LParam  uintptr
++	Time    uint32
++	Pt      point
++}
++
++type wndClassEx struct {
++	CbSize        uint32
++	Style         uint32
++	LpfnWndProc   uintptr
++	CbClsExtra    int32
++	CbWndExtra    int32
++	HInstance     uintptr
++	HIcon         uintptr
++	HCursor       uintptr
++	HbrBackground uintptr
++	LpszMenuName  *uint16
++	LpszClassName *uint16
++	HIconSm       uintptr
++}
++
++type guid struct {
++	Data1 uint32
++	Data2 uint16
++	Data3 uint16
++	Data4 [8]byte
++}
++
++type notifyIconData struct {
++	CbSize           uint32
++	HWnd             uintptr
++	UID              uint32
++	UFlags           uint32
++	UCallbackMessage uint32
++	HIcon            uintptr
++	SzTip            [128]uint16
++	DwState          uint32
++	DwStateMask      uint32
++	SzInfo           [256]uint16
++	UVersion         uint32
++	SzInfoTitle      [64]uint16
++	DwInfoFlags      uint32
++	GuidItem         guid
++	HBalloonIcon     uintptr
++}
++
++func mustUTF16(s string) *uint16 {
++	p, err := syscall.UTF16PtrFromString(s)
++	if err != nil {
++		p, _ = syscall.UTF16PtrFromString(strings.ReplaceAll(s, "\x00", ""))
++	}
++	return p
++}
++
++// ---------------------------------------------------------------- 运行态
++
++type uiState struct {
++	mu        sync.Mutex
++	hwnd      uintptr
++	logBox    uintptr
++	statusCtl uintptr
++	detailCtl uintptr
++	btnStart  uintptr
++	btnStop   uintptr
++
++	cfgPath string
++	apiKey  string
++	keyCtl  uintptr
++	child   *exec.Cmd
++	childAt time.Time
++
++	logLines []string
++	logFile  *os.File
++
++	// 健康检查结果（由轮询 goroutine 写，UI 线程读）
++	healthy  int
++	total    int
++	lastErr  string
++	up       bool
++	listen   string
++	healthAt time.Time
++}
++
++var ui uiState
++
++func (s *uiState) appendLog(line string) {
++	s.mu.Lock()
++	s.logLines = append(s.logLines, line)
++	if len(s.logLines) > 400 {
++		s.logLines = s.logLines[len(s.logLines)-400:]
++	}
++	f := s.logFile
++	s.mu.Unlock()
++	if f != nil {
++		_, _ = f.WriteString(line + "\r\n")
++	}
++}
++
++func (s *uiState) logSnapshot() []string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := make([]string, len(s.logLines))
++	copy(out, s.logLines)
++	return out
++}
++
++func (s *uiState) running() bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.child != nil
++}
++
++// startGateway 以隐藏子进程方式拉起网关（与命令行 `exe -config <path>` 完全同参）。
++func (s *uiState) startGateway() {
++	if s.running() {
++		return
++	}
++	exe, err := os.Executable()
++	if err != nil {
++		ui.appendLog("[ui] 取自身路径失败：" + err.Error())
++		return
++	}
++	cfg, err := filepath.Abs(s.cfgPath)
++	if err != nil {
++		cfg = s.cfgPath
++	}
++	if _, err := os.Stat(cfg); err != nil {
++		ui.appendLog("[ui] 找不到配置文件：" + cfg + "（先在目录里放 config.json）")
++		return
++	}
++
++	cmd := exec.Command(exe, "-config", cfg, "-ui=false")
++	cmd.Dir = filepath.Dir(cfg) // 网关按 cwd 解析 ./auths、./data
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
++
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		ui.appendLog("[ui] 建管道失败：" + err.Error())
++		return
++	}
++	cmd.Stdout = outW
++	cmd.Stderr = outW
++
++	if err := cmd.Start(); err != nil {
++		outR.Close()
++		outW.Close()
++		ui.appendLog("[ui] 启动失败：" + err.Error())
++		return
++	}
++	outW.Close() // 让读取端在子进程退出后收到 EOF
++
++	s.mu.Lock()
++	s.child = cmd
++	s.childAt = time.Now()
++	s.logLines = s.logLines[:0]
++	s.mu.Unlock()
++
++	// 配置可能刚被改过：启动时重读一次 api_key，界面上显示的才是当前生效值。
++	if k := readApiKey(cfg); k != ui.apiKey {
++		ui.apiKey = k
++		setText(ui.keyCtl, k)
++	}
++	ui.appendLog(fmt.Sprintf("[ui] 已启动网关 pid=%d  config=%s", cmd.Process.Pid, cfg))
++
++	// 日志搬运：子进程 stdout/stderr → 环形缓冲 + gateway.log
++	go func() {
++		sc := bufio.NewScanner(outR)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			ui.appendLog(sc.Text())
++		}
++		_, _ = io.Copy(io.Discard, outR)
++		outR.Close()
++	}()
++
++	// 退出感知
++	go func() {
++		err := cmd.Wait()
++		s.mu.Lock()
++		if s.child == cmd {
++			s.child = nil
++		}
++		s.mu.Unlock()
++		if err != nil {
++			ui.appendLog("[ui] 网关进程已退出：" + err.Error())
++		} else {
++			ui.appendLog("[ui] 网关进程已退出（code=0）")
++		}
++	}()
++}
++
++// stopGateway 停掉子进程。Windows 没有 SIGTERM 语义，直接 Kill；
++// 网关的落盘是 tmp+rename 原子写，强杀最多丢最后一轮内存态，不会写坏文件。
++func (s *uiState) stopGateway() {
++	s.mu.Lock()
++	cmd := s.child
++	s.mu.Unlock()
++	if cmd == nil || cmd.Process == nil {
++		return
++	}
++	ui.appendLog(fmt.Sprintf("[ui] 停止网关 pid=%d", cmd.Process.Pid))
++	_ = cmd.Process.Kill()
++}
++
++func (s *uiState) openPanel() {
++	port := "7863"
++	if i := strings.LastIndex(s.listen, ":"); i >= 0 && i+1 < len(s.listen) {
++		port = s.listen[i+1:]
++	}
++	url := "http://127.0.0.1:" + port + "/panel/"
++	if s.apiKey != "" {
++		url += "#key=" + neturl.QueryEscape(s.apiKey)
++	}
++	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(mustUTF16("open"))),
++		uintptr(unsafe.Pointer(mustUTF16(url))), 0, 0, swShow)
++}
++
++// pollHealth 每 2s 打一次 /healthz；端口从 config 读，读不到就按 7863。
++func (s *uiState) pollHealth() {
++	for {
++		time.Sleep(2 * time.Second)
++		s.mu.Lock()
++		running := s.child != nil
++		listen := s.listen
++		s.mu.Unlock()
++
++		port := "7863"
++		if i := strings.LastIndex(listen, ":"); i >= 0 && i+1 < len(listen) {
++			port = listen[i+1:]
++		}
++		client := http.Client{Timeout: 2 * time.Second}
++		resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
++		s.mu.Lock()
++		if err != nil {
++			s.up = false
++			s.lastErr = err.Error()
++		} else {
++			var body struct {
++				Healthy int `json:"healthy"`
++				Total   int `json:"total"`
++			}
++			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
++			resp.Body.Close()
++			_ = json.Unmarshal(data, &body)
++			// 503 也会带 body：healthy=0 但服务在
++			s.up = resp.StatusCode < 500 || resp.StatusCode == http.StatusServiceUnavailable
++			s.healthy, s.total = body.Healthy, body.Total
++			s.lastErr = ""
++		}
++		s.healthAt = time.Now()
++		_ = running
++		s.mu.Unlock()
++	}
++}
++
++// ---------------------------------------------------------------- 窗口
++
++var (
++	procEnableWindow  = user32.NewProc("EnableWindow")
++	procGetClientRect = user32.NewProc("GetClientRect")
++	wndProcCallback   = syscall.NewCallback(wndProc)
++)
++
++type rect struct{ Left, Top, Right, Bottom int32 }
++
++const (
++	wsPopup      = 0x80000000
++	tpmReturnCmd = 0x0100
++)
++
++func readListen(cfgPath string) string {
++	raw, err := os.ReadFile(cfgPath)
++	if err != nil {
++		return ":7863"
++	}
++	var c struct {
++		Listen string `json:"listen"`
++	}
++	if err := json.Unmarshal(raw, &c); err != nil || strings.TrimSpace(c.Listen) == "" {
++		return ":7863"
++	}
++	return c.Listen
++}
++
++func u16ptr(s string) uintptr { return uintptr(unsafe.Pointer(mustUTF16(s))) }
++
++// createChild 建一个子控件（BUTTON/STATIC/EDIT 都是系统预注册类）。
++func createChild(parent uintptr, class, text string, style uint32, x, y, w, h int32, id uint16, hInst uintptr) uintptr {
++	hw, _, _ := procCreateWindowExW.Call(0, u16ptr(class), u16ptr(text),
++		uintptr(wsChild|wsVisible|style), uintptr(x), uintptr(y), uintptr(w), uintptr(h),
++		parent, uintptr(id), hInst, 0)
++	return hw
++}
++
++func setText(h uintptr, s string) {
++	if h != 0 {
++		procSetWindowTextW.Call(h, u16ptr(s))
++	}
++}
++
++const (
++	trayID    = 1
++	trayTip   = "WorkBuddy 网关（双击打开窗口）"
++	trayClass = "Wb2apiLauncherCls"
++)
++
++func addTray(hwnd uintptr) {
++	var nid notifyIconData
++	nid.CbSize = uint32(unsafe.Sizeof(nid))
++	nid.HWnd = hwnd
++	nid.UID = trayID
++	nid.UFlags = nifMessage | nifIcon | nifTip
++	nid.UCallbackMessage = msgTray
++	icon, _, _ := procLoadIconW.Call(0, idiApplication)
++	nid.HIcon = icon
++	copy(nid.SzTip[:], syscall.StringToUTF16(trayTip))
++	procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
++}
++
++func removeTray(hwnd uintptr) {
++	var nid notifyIconData
++	nid.CbSize = uint32(unsafe.Sizeof(nid))
++	nid.HWnd = hwnd
++	nid.UID = trayID
++	procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
++}
++
++func showWindow(hwnd uintptr) {
++	procShowWindow.Call(hwnd, swShow)
++	procShowWindow.Call(hwnd, swRestore)
++	procSetForegroundWin.Call(hwnd)
++}
++
++// trayMenu 右键托盘菜单：显示/启动/停止/退出。
++func trayMenu(hwnd uintptr) {
++	h, _, _ := procCreatePopupMenu.Call()
++	appendItem := func(id uintptr, text string) {
++		procAppendMenuW.Call(h, mfString, id, u16ptr(text))
++	}
++	appendItem(uintptr(trayCmdShow), "显示窗口")
++	procAppendMenuW.Call(h, mfSeparator, 0, 0)
++	appendItem(uintptr(trayCmdStart), "启动网关")
++	appendItem(uintptr(trayCmdStop), "停止网关")
++	procAppendMenuW.Call(h, mfSeparator, 0, 0)
++	appendItem(uintptr(trayCmdExit), "退出（并停止网关）")
++
++	var pt point
++	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
++	// 菜单消失前必须把窗口设到前台，否则点外部不收起（Win32 老规矩）
++	procSetForegroundWin.Call(hwnd)
++	cmd, _, _ := procTrackPopupMenu.Call(h, tpmRightButton|tpmBottomAlign|tpmReturnCmd,
++		uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
++	switch cmd {
++	case uintptr(trayCmdShow):
++		showWindow(hwnd)
++	case uintptr(trayCmdStart):
++		go ui.startGateway()
++	case uintptr(trayCmdStop):
++		go ui.stopGateway()
++	case uintptr(trayCmdExit):
++		ui.stopGateway()
++		removeTray(hwnd)
++		procDestroyWindow.Call(hwnd)
++	}
++}
++
++func refreshUI() {
++	running := ui.running()
++	ui.mu.Lock()
++	up, healthy, total, lastErr := ui.up, ui.healthy, ui.total, ui.lastErr
++	startedAt := ui.childAt
++	listen := ui.listen
++	ui.mu.Unlock()
++
++	var status, detail string
++	switch {
++	case !running:
++		status = "已停止"
++		detail = "点「启动网关」开始；配置：" + ui.cfgPath
++	case up && healthy > 0:
++		status = fmt.Sprintf("运行中 · %d/%d 个账号可用", healthy, total)
++		detail = fmt.Sprintf("监听 %s · 已运行 %s", listen, time.Since(startedAt).Round(time.Second))
++	case up:
++		status = "运行中 · 暂无可用账号"
++		detail = fmt.Sprintf("监听 %s · 已运行 %s（0/%d，去面板添加账号）", listen, time.Since(startedAt).Round(time.Second), total)
++	default:
++		status = "启动中…（或网关无响应）"
++		detail = fmt.Sprintf("监听 %s · %s", listen, lastErr)
++	}
++	setText(ui.statusCtl, status)
++	setText(ui.detailCtl, detail)
++	procEnableWindow.Call(ui.btnStart, b2u(!running))
++	procEnableWindow.Call(ui.btnStop, b2u(running))
++
++	lines := ui.logSnapshot()
++	if len(lines) > 200 {
++		lines = lines[len(lines)-200:]
++	}
++	setText(ui.logBox, strings.Join(lines, "\r\n"))
++}
++
++func b2u(b bool) uintptr {
++	if b {
++		return 1
++	}
++	return 0
++}
++
++func wndProc(hwnd uintptr, m uint32, wparam, lparam uintptr) uintptr {
++	switch m {
++	case wmCommand:
++		switch uint16(wparam & 0xFFFF) {
++		case idStart:
++			go ui.startGateway()
++		case idStop:
++			go ui.stopGateway()
++		case idPanel:
++			ui.openPanel()
++		case idHide:
++			procShowWindow.Call(hwnd, swHide)
++		case idCopy:
++			if ui.apiKey != "" {
++				setClipboardText(hwnd, ui.apiKey)
++				ui.appendLog("[ui] api_key 已复制到剪贴板")
++			}
++			refreshUI()
++		}
++	case wmSysCommand:
++		if (wparam & 0xFFF0) == scMinimize {
++			procShowWindow.Call(hwnd, swHide) // 最小化 = 收进托盘
++			return 0
++		}
++	case wmClose:
++		procShowWindow.Call(hwnd, swHide) // 关窗不退出，网关继续跑
++		return 0
++	case wmTimer:
++		if wparam == uintptr(timerRefresh) {
++			refreshUI()
++		}
++		return 0
++	case msgTray:
++		switch lparam {
++		case wmLButtonDblClk:
++			showWindow(hwnd)
++		case wmRButtonUp:
++			trayMenu(hwnd)
++		}
++		return 0
++	case wmDestroy:
++		removeTray(hwnd)
++		ui.stopGateway()
++		procPostQuitMessage.Call(0)
++		return 0
++	}
++	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(m), wparam, lparam)
++	return r
++}
++
++// runUI 建窗口并进入消息循环（阻塞到窗口销毁）。
++func runUI(cfgPath string) {
++	// Win32 硬约束：创建窗口、SetTimer 与消息循环必须跑在同一条 OS 线程上。
++	// 不加 LockOSThread 时 goroutine 可能被调度到别的线程，症状是「窗口出来了，
++	// 但鼠标键盘全无反应」——消息被投递到了另一条线程的队列里。
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++
++	procSetProcessDPIAware.Call()
++
++	ui.cfgPath = cfgPath
++	if _, err := os.Stat(cfgPath); err != nil {
++		// 首次使用：与命令行模式一样自动落一份推荐配置（含随机 api_key），否则「启动网关」无从谈起。
++		if key, werr := WriteDefault(cfgPath); werr == nil {
++			defer func() {
++				ui.appendLog("[ui] 未找到配置文件，已生成推荐配置（api_key=" + key + "，见 " + cfgPath + "）")
++			}()
++		}
++	}
++	ui.listen = readListen(cfgPath)
++	ui.apiKey = readApiKey(cfgPath)
++	if f, err := os.OpenFile(filepath.Join(filepath.Dir(cfgPath), "gateway.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
++		ui.logFile = f
++	}
++	ui.appendLog("[ui] 图形外壳启动；网关配置：" + cfgPath)
++
++	hInst, _, _ := procGetModuleHandleW.Call(0)
++	icon, _, _ := procLoadIconW.Call(0, idiApplication)
++	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
++
++	wc := wndClassEx{
++		CbSize:        uint32(unsafe.Sizeof(wndClassEx{})),
++		LpfnWndProc:   wndProcCallback,
++		HInstance:     hInst,
++		HIcon:         icon,
++		HCursor:       cursor,
++		LpszClassName: mustUTF16(trayClass),
++	}
++	if atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
++		msgBox("注册窗口类失败：" + err.Error())
++		return
++	}
++
++	// 固定尺寸（去掉 WS_THICKFRAME / WS_MAXIMIZEBOX），布局按像素写死。
++	const style = wsOverlappedWindow &^ (0x00040000 | 0x00010000)
++	hwnd, _, err := procCreateWindowExW.Call(0, u16ptr(trayClass), u16ptr("WorkBuddy 网关 · 控制台"),
++		uintptr(style), 240, 160, 800, 600, 0, 0, hInst, 0)
++	if hwnd == 0 {
++		msgBox("创建窗口失败：" + err.Error())
++		return
++	}
++	ui.hwnd = hwnd
++
++	font, _, _ := pGetStockObject.Call(defaultGuiFont)
++	mk := func(class, text string, st uint32, x, y, w, h int32, id uint16) uintptr {
++		c := createChild(hwnd, class, text, st, x, y, w, h, id, hInst)
++		procSendMessageW.Call(c, wmSetFont, font, 1)
++		return c
++	}
++
++	mk("STATIC", "状态：", ssLeft, 18, 18, 56, 22, 0)
++	ui.statusCtl = mk("STATIC", "已停止", ssLeft, 76, 18, 690, 22, idStatus)
++	ui.detailCtl = mk("STATIC", "", ssLeft, 18, 44, 748, 22, idDetail)
++	ui.btnStart = mk("BUTTON", "启动网关", bsPushButton, 18, 76, 100, 30, idStart)
++	ui.btnStop = mk("BUTTON", "停止网关", bsPushButton, 126, 76, 100, 30, idStop)
++	mk("BUTTON", "打开面板", bsPushButton, 234, 76, 100, 30, idPanel)
++	mk("BUTTON", "隐藏到托盘", bsPushButton, 342, 76, 110, 30, idHide)
++	mk("STATIC", "API Key：", ssLeft, 18, 116, 64, 24, 0)
++	ui.keyCtl = mk("EDIT", ui.apiKey, esReadOnly|wsBorder, 88, 116, 560, 24, idKey)
++	mk("BUTTON", "复制", bsPushButton, 656, 114, 64, 28, idCopy)
++	mk("STATIC", "运行日志（最近 200 行，同时写入 gateway.log）", ssLeft, 18, 152, 500, 20, 0)
++	ui.logBox = mk("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 18, 176, 748, 364, idLog)
++
++	ui.appendLog("[ui] window created")
++	procShowWindow.Call(hwnd, swShow)
++	procUpdateWindow.Call(hwnd)
++	ui.appendLog("[ui] shown")
++	procSetTimer.Call(hwnd, uintptr(timerRefresh), 1000, 0)
++	ui.appendLog("[ui] timer set")
++	addTray(hwnd)
++	ui.appendLog("[ui] tray added")
++
++	go ui.pollHealth()
++
++	// refreshUI 会 EnableWindow，先刷一次让按钮初值正确
++	refreshUI()
++	ui.appendLog("[ui] first refresh done, entering message loop")
++
++	var msg msgT
++	for {
++		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
++		if int32(r) <= 0 {
++			break
++		}
++		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
++		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
++	}
++	if ui.logFile != nil {
++		_ = ui.logFile.Close()
++	}
++}
++
++func msgBox(text string) {
++	procMsgBoxW.Call(0, u16ptr(text), u16ptr("WorkBuddy 网关"), 0x10)
++}
++
++func defaultUI() bool { return len(os.Args) == 1 }
++
++// readApiKey 从 config.json 读 api_key（空 = 未启用鉴权）。
++func readApiKey(cfgPath string) string {
++	raw, err := os.ReadFile(cfgPath)
++	if err != nil {
++		return ""
++	}
++	var c struct {
++		APIKey string `json:"api_key"`
++	}
++	if err := json.Unmarshal(raw, &c); err != nil {
++		return ""
++	}
++	return strings.TrimSpace(c.APIKey)
++}
++
++// setClipboardText 把文本放进剪贴板（CF_UNICODETEXT）。成功时内存归系统所有，不再释放。
++func setClipboardText(hwnd uintptr, text string) bool {
++	u := syscall.StringToUTF16(text) // 含结尾 NUL
++	const gmemMoveable, gmemZeroInit, cfUnicodeText = 0x0002, 0x0040, 13
++	h, _, _ := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(u)*2))
++	if h == 0 {
++		return false
++	}
++	ptr, _, _ := procGlobalLock.Call(h)
++	if ptr == 0 {
++		return false
++	}
++	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u))
++	copy(dst, u)
++	procGlobalUnlock.Call(h)
++
++	if r, _, _ := procOpenClipboard.Call(hwnd); r == 0 {
++		return false
++	}
++	procEmptyClipboard.Call()
++	ok, _, _ := procSetClipboardData.Call(cfUnicodeText, h)
++	procCloseClipboard.Call()
++	return ok != 0
++}
