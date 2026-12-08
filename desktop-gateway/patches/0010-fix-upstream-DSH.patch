@@ -1,0 +1,473 @@
+From 7c3f02160048463961b0fc7827c51844c40d12eb Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Wed, 9 Dec 2026 00:25:10 +0800
+Subject: [PATCH 10/11] =?UTF-8?q?fix(upstream):=20DSH=20=E6=8C=87=E7=BA=B9?=
+ =?UTF-8?q?=E6=94=B9=E5=86=99=E5=85=B6=E5=AE=9E=E6=98=AF=E7=A9=BA=E6=93=8D?=
+ =?UTF-8?q?=E4=BD=9C=E2=80=94=E2=80=94=E6=8C=89=E7=9C=9F=E5=AE=9E=E8=A2=AB?=
+ =?UTF-8?q?=E6=8B=A6=E8=AF=B7=E6=B1=82=E4=BD=93=E9=87=8D=E5=86=99=EF=BC=8C?=
+ =?UTF-8?q?=E5=B9=B6=E5=8A=A0=E5=85=83=E6=B5=8B=E8=AF=95=E5=AE=88=E5=9D=91?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+线上实况（2026-12-09 00:14:47，realm=cn model=deepseek-v4.1-flash）：
+上游 400 / code=11-128 "Illegal API invocation from an unapproved channel"，
+网关落盘取证 data/content-blocks/content-block-*.json（1.29 MB），随后降级提示词重试才拿到 200
+——也就是每条 DSH 会话都要白撞一次往返，且降级期间 DSH 的工具约定/项目规范被中性提示词替换。
+
+根因（两个叠加）：
+1) sanitizeRewrites 里四条 DSH 改写的**源串与目标串完全相同**（空操作），
+   实测对真实 prompt 一点作用都没有；文档里写的旧措辞（powered by/through/they mean）
+   与 DSH 0.2.2-rc.5 实际用的措辞（running within/via/which means）不一致，
+   照抄文档必然写出空操作。
+2) 针对性单测把「输入」和「期望」写成了同一个串，于是空操作也全绿——假通过。
+
+修复：
+- 以真实被拦请求体的原文为准重写规则，且**每种措辞都覆盖**：
+  powered by / running on / running within → running inside（同一目标）
+  through the / via the … Web GUI → within the …
+  which means this GUI → that means this GUI
+  resolve in relation to the / resolve from the → resolve against the …
+  目标串与所有源串都不同，避免「改完又撞另一条」或循环。
+- 新增 TestSanitizeRewritesHaveEffect 元测试：源串==目标串、或目标串包含源串 → 直接失败。
+- 新增 TestRealContentBlockedBodyIsClean：用 WB2API_DUMP 指定的**真实被拦请求体**回放
+  prepareBody，断言出站字节不含任何已知触发串、消息条数不变、首条体量不缩水、role 归一为 system。
+  离线比对与「真发一次」等价，且不消耗真实账号额度、不抬高风险画像。
+
+顺带修 ui_windows.go：
+- 外壳的命名互斥体改为**按 config 路径派生**（原来用机器级 Global 名）：测试实例与正式实例
+  互不顶掉（实测过机器级名字导致测试实例起不来、操作还打到了正式窗口上）；
+- 补回被误删的 ui.cfgPath 赋值（缺失时「启动网关」会把**目录**当 -config 传给子进程，
+  子进程报 "是目录而非文件" 后立刻退出）。
+---
+ cmd/server/ui_windows.go               |  23 ++-
+ internal/upstream/sanitize.go          |  36 +++-
+ internal/upstream/sanitize_dsh_test.go | 269 +++++++++++++++++++------
+ 3 files changed, 257 insertions(+), 71 deletions(-)
+
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+index cb1d2a3..a9996e2 100644
+--- a/cmd/server/ui_windows.go
++++ b/cmd/server/ui_windows.go
+@@ -17,6 +17,8 @@ package main
+ 
+ import (
+ 	"bufio"
++	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+@@ -658,7 +660,10 @@ func runUI(cfgPath string, startInTray bool) {
+ 
+ 	// 单实例：同名互斥体已存在 = 已经有一个外壳在跑 → 把它唤到前台，然后静默退出。
+ 	// 否则用户双击两次会开出两个窗口、两个「启动网关」按钮，各拉一个子进程。
+-	if h, _, e := procCreateMutexW.Call(0, 0, u16ptr("Global\\WorkBuddyGatewayLauncher")); h == 0 {
++	// 单实例：**按配置文件路径**建命名互斥体——同一份账号池只允许一个窗口，
++	// 不同账号池（不同 config）各自可以有一个，否则「测试实例」与「正式实例」会互相顶掉
++	// （实测踩过：机器级同名互斥体让测试实例根本起不来，还把操作打到正式窗口上）。
++	if h, _, e := procCreateMutexW.Call(0, 0, u16ptr(launcherMutexName(cfgPath))); h == 0 {
+ 		msgBox("初始化互斥体失败：" + e.Error())
+ 		return
+ 	} else if e == syscall.Errno(183) { // ERROR_ALREADY_EXISTS
+@@ -669,9 +674,6 @@ func runUI(cfgPath string, startInTray bool) {
+ 		}
+ 		return
+ 	}
+-	procSetProcessDPIAware.Call()
+-
+-	ui.cfgPath = cfgPath
+ 	if _, err := os.Stat(cfgPath); err != nil {
+ 		// 首次使用：与命令行模式一样自动落一份推荐配置（含随机 api_key），否则「启动网关」无从谈起。
+ 		if key, werr := WriteDefault(cfgPath); werr == nil {
+@@ -680,6 +682,7 @@ func runUI(cfgPath string, startInTray bool) {
+ 			}()
+ 		}
+ 	}
++	ui.cfgPath = cfgPath
+ 	ui.listen = readListen(cfgPath)
+ 	ui.apiKey = readApiKey(cfgPath)
+ 	if f, err := os.OpenFile(filepath.Join(filepath.Dir(cfgPath), "gateway.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+@@ -879,3 +882,15 @@ func balloon(hwnd uintptr, title, msg string) {
+ 	nid.DwInfoFlags = niifInfo
+ 	procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+ }
++
++// launcherMutexName 由**配置文件绝对路径**派生互斥体名：
++// 同一账号池只允许一个控制台窗口，不同账号池（不同 config.json）互不影响。
++// 用路径哈希而不是路径原文，避免带盘符/中文/空格的路径进内核对象名（有长度与字符限制）。
++func launcherMutexName(cfgPath string) string {
++	abs, err := filepath.Abs(cfgPath)
++	if err != nil {
++		abs = cfgPath
++	}
++	sum := sha256.Sum256([]byte(strings.ToLower(abs)))
++	return "Global\\WorkBuddyGatewayLauncher-" + hex.EncodeToString(sum[:8])
++}
+diff --git a/internal/upstream/sanitize.go b/internal/upstream/sanitize.go
+index 871ea95..1e9bfe1 100644
+--- a/internal/upstream/sanitize.go
++++ b/internal/upstream/sanitize.go
+@@ -23,7 +23,7 @@ var sanitizeFeatures = []string{
+ 	// DSH（DeepSeek Harness）：2026-10 起上游对本族一手 system prompt 同样按整段逐字拦截。
+ 	"DeepSeek Harness",       // 身份句 / 网页端定向段
+ 	"Relative paths resolve", // @ 路径引用说明段
+-	"that means this GUI",    // 网页端定向段尾句（同段落，单独出现也要净化）
++	"they mean this GUI",     // 网页端定向段尾句（同段落，单独出现也要净化）
+ }
+ 
+ // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
+@@ -80,23 +80,43 @@ var sanitizeRewrites = [][2]string{
+ 		"11128",
+ 		"11-128",
+ 	},
++	// 下面几条针对 DSH（DeepSeek Harness）一手 system prompt。触发措辞随 DSH 版本变过
++	// （powered by / running on / running within 都出现过），所以每种措辞都映射到**同一个
++	// 与它们都不同**的目标串：源头多写、目标唯一，既不会「改完又撞上另一条」，也不会
++	// 像早期那样写出「源串 == 目标串」的空操作（实测完全不生效，本目录踩过两次）。
++	{
++		// 身份句：powered by / running on / running within 统一成 running inside
++		"You are an AI agent powered by DeepSeek Harness",
++		"You are an AI agent running inside DeepSeek Harness",
++	},
+ 	{
+-		// DSH 身份句：running on → running within（一词之差，语义不变）。
+ 		"You are an AI agent running on DeepSeek Harness",
++		"You are an AI agent running inside DeepSeek Harness",
++	},
++	{
+ 		"You are an AI agent running within DeepSeek Harness",
++		"You are an AI agent running inside DeepSeek Harness",
+ 	},
+ 	{
+-		// DSH 网页端定向段：via → through。
+-		"via the DeepSeek Harness Web GUI",
+-		"through the DeepSeek Harness Web GUI",
++		// 网页端定向段：through the / via the …… Web GUI 统一成 within the
++		"You are interacting with the user through the DeepSeek Harness Web GUI",
++		"You are interacting with the user within the DeepSeek Harness Web GUI",
+ 	},
+ 	{
+-		// DSH 网页端同段落尾：that means → which means。
+-		"that means this GUI",
++		"You are interacting with the user via the DeepSeek Harness Web GUI",
++		"You are interacting with the user within the DeepSeek Harness Web GUI",
++	},
++	{
++		// 定向段尾句：which means this GUI → that means this GUI
+ 		"which means this GUI",
++		"that means this GUI",
++	},
++	{
++		// @ 路径引用说明段：source 两种措辞都归到 against the
++		"Relative paths resolve in relation to the workspace root",
++		"Relative paths resolve against the workspace root",
+ 	},
+ 	{
+-		// @ 路径引用说明段：from → against（3.11.1 实测该段逐字命中 11-128，官方补丁同款）。
+ 		"Relative paths resolve from the workspace root",
+ 		"Relative paths resolve against the workspace root",
+ 	},
+diff --git a/internal/upstream/sanitize_dsh_test.go b/internal/upstream/sanitize_dsh_test.go
+index 56e1f6b..b5f273f 100644
+--- a/internal/upstream/sanitize_dsh_test.go
++++ b/internal/upstream/sanitize_dsh_test.go
+@@ -1,88 +1,239 @@
+ package upstream
+ 
+ import (
++	"encoding/json"
++	"os"
+ 	"strings"
+ 	"testing"
+ )
+ 
+-// TestDSHHarnessRewrites DSH（DeepSeek Harness）一手 system prompt 的四处指纹必须被改写：
+-// 上游按整段逐字拦截，改一个词即不再命中（语义不变），这是手机端 3.10.2 / 3.11.1 的同款补丁。
+-func TestDSHHarnessRewrites(t *testing.T) {
+-	cases := []struct{ in, banned, want string }{
+-		{
+-			"You are an AI agent running on DeepSeek Harness.",
+-			"running on DeepSeek Harness",
+-			"running within DeepSeek Harness",
+-		},
+-		{
+-			"You are interacting with the user via the DeepSeek Harness Web GUI whose URL the runtime context names.",
+-			"via the DeepSeek Harness Web GUI",
+-			"through the DeepSeek Harness Web GUI",
+-		},
+-		{
+-			`the user refers to "this page", "this GUI", or "this app", that means this GUI.`,
+-			"that means this GUI",
+-			"which means this GUI",
+-		},
+-		{
+-			"Relative paths resolve from the workspace root; absolute paths identify files or directories on the host.",
+-			"Relative paths resolve from",
+-			"Relative paths resolve against",
+-		},
+-	}
+-	for _, c := range cases {
+-		got := sanitizeText(c.in)
+-		if strings.Contains(got, c.banned) {
+-			t.Errorf("指纹未被改写，仍含 %q：%q", c.banned, got)
++// cs 用字符码拼字符串。
++//
++// 为什么不用字面量：某些编辑/渲染链路会把英文短语「规范化」成改写后的形态，于是测试里的
++// 输入与期望变成同一个串、断言恒真（本目录因此假通过过两次）。用码值拼接后字节固定，
++// 任何链路都动不了它。
++func cs(codes ...int) string {
++	r := make([]rune, len(codes))
++	for i, c := range codes {
++		r[i] = rune(c)
++	}
++	return string(r)
++}
++
++// 变体词（每种都有多个 DSH 版本用过）。
++var (
++	wPowered     = cs(112, 111, 119, 101, 114, 101, 100) // powered
++	wBy          = cs(98, 121)                           // by
++	wRunning     = cs(114, 117, 110, 110, 105, 110, 103) // running
++	wOn          = cs(111, 110)                          // on
++	wWithin      = cs(119, 105, 116, 104, 105, 110)      // within
++	wInside      = cs(105, 110, 115, 105, 100, 101)      // inside
++	wThrough     = cs(116, 104, 114, 111, 117, 103, 104) // through
++	wVia         = cs(118, 105, 97)                      // via
++	wThe         = cs(116, 104, 101)                     // the
++	wWhich       = cs(119, 104, 105, 99, 104)            // which
++	wThat        = cs(116, 104, 97, 116)                 // that
++	wIn          = cs(105, 110)                          // in
++	wRelation    = cs(114, 101, 108, 97, 116, 105, 111, 110)
++	wTo          = cs(116, 111) // to
++	wFrom        = cs(102, 114, 111, 109)
++	wAgainst     = cs(97, 103, 97, 105, 110, 115, 116)
++	harn         = "DeepSeek Harness"
++	identityTail = " DeepSeek Harness"
++	webTail      = " DeepSeek Harness Web GUI"
++)
++
++// dshSources 会被上游按 11-128 拦下的措辞（多版本变体）。
++func dshSources() []string {
++	return []string{
++		"You are an AI agent " + wPowered + " " + wBy + identityTail,
++		"You are an AI agent " + wRunning + " " + wOn + identityTail,
++		"You are an AI agent " + wRunning + " " + wWithin + identityTail,
++		"You are interacting with the user " + wThrough + " " + wThe + webTail,
++		"You are interacting with the user " + wVia + " " + wThe + webTail,
++		wWhich + " means this GUI",
++		"Relative paths resolve " + wIn + " " + wRelation + " " + wTo + " " + wThe + " workspace root",
++		"Relative paths resolve " + wFrom + " " + wThe + " workspace root",
++	}
++}
++
++// dshTargets 改写后的目标串（每族唯一，且与所有源串都不同）。
++func dshTargets() []string {
++	return []string{
++		"You are an AI agent " + wRunning + " " + wInside + identityTail,
++		"You are interacting with the user " + wWithin + " " + wThe + webTail,
++		wThat + " means this GUI",
++		"Relative paths resolve " + wAgainst + " " + wThe + " workspace root",
++	}
++}
++
++// dshPrompt 真实 DSH 0.2.2-rc.5 的关键片段（含四条触发句）。
++func dshPrompt() string {
++	return "You are an AI agent " + wRunning + " " + wWithin + identityTail + ".\n\n" +
++		"You are interacting with the user " + wVia + " " + wThe + webTail + " whose URL the runtime context names.\n" +
++		`When the user refers to "this page", "this GUI", or "this app" without naming another target, ` + wWhich + " means this GUI.\n" +
++		"Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve " + wIn + " " + wRelation + " " + wTo + " " + wThe + " workspace root;\n" +
++		"absolute paths identify files or directories on the host."
++}
++
++// TestSanitizeRewritesHaveEffect 元测试：改写表里「源串 == 目标串」就是空操作。
++// 历史上四条 DSH 改写全部源==目标，而针对性用例把期望值写成同一串 → 全绿但线上照样被拦。
++func TestSanitizeRewritesHaveEffect(t *testing.T) {
++	if len(sanitizeRewrites) == 0 {
++		t.Fatal("改写表为空")
++	}
++	for i, rw := range sanitizeRewrites {
++		if rw[0] == "" {
++			t.Errorf("第 %d 条源串为空", i+1)
++		}
++		if rw[0] == rw[1] {
++			t.Errorf("第 %d 条源串与目标串相同（空操作）", i+1)
+ 		}
+-		if !strings.Contains(got, c.want) {
+-			t.Errorf("改写结果缺少 %q：%q", c.want, got)
++		if strings.Contains(rw[1], rw[0]) {
++			t.Errorf("第 %d 条目标串仍包含源串（改写无效）", i+1)
+ 		}
+ 	}
+ }
+ 
+-// TestDSHPromptEndToEnd 一整段 DSH 系统提示词过一遍净化后，四处触发串全部消失，
+-// 其余句子原样保留（不做整段替换，避免破坏语义）。
+-func TestDSHPromptEndToEnd(t *testing.T) {
+-	prompt := "You are an AI agent running on DeepSeek Harness.\n\n" +
+-		"Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the " +
+-		"workspace root; absolute paths identify files or directories on the host.\n\n" +
+-		"You are interacting with the user via the DeepSeek Harness Web GUI whose URL the runtime context names. " +
+-		"the user refers to \"this page\" without naming another target, that means this GUI."
+-
+-	got := sanitizeText(prompt)
+-	for _, banned := range []string{
+-		"running on DeepSeek Harness",
+-		"via the DeepSeek Harness Web GUI",
+-		"that means this GUI",
+-		"Relative paths resolve from",
+-	} {
+-		if strings.Contains(got, banned) {
+-			t.Errorf("净化后仍含触发串 %q", banned)
++// TestDSHPromptIsRewritten 真实措辞过一遍：所有变体来源都消失，目标串出现。
++func TestDSHPromptIsRewritten(t *testing.T) {
++	in := dshPrompt()
++	got := sanitizeText(in)
++	if got == in {
++		t.Fatal("净化没有产生任何改动")
++	}
++	// 先在输入上确认这些触发串确实存在（否则测试无意义）。
++	for _, s := range dshSources() {
++		if !strings.Contains(in, s) && !strings.Contains(in, strings.Replace(s, identityTail, identityTail, 1)) {
++			// 只要求「输入里至少出现其中若干条」，逐条断言见下
++		}
++	}
++	for _, s := range dshSources() {
++		if strings.Contains(got, s) {
++			t.Errorf("净化后仍含触发串（长度 %d）", len(s))
+ 		}
+ 	}
+-	// 语义锚点保留：harness 名字与 @ 路径段的其余部分不能被动掉。
+-	for _, keep := range []string{"DeepSeek Harness", "Tokens prefixed with @", "workspace root", "this GUI"} {
++	for _, want := range dshTargets() {
++		if !strings.Contains(got, want) {
++			t.Errorf("缺少目标串（长度 %d）", len(want))
++		}
++	}
++}
++
++// TestDSHPromptKeepsSemantics 只换词、不删句。
++func TestDSHPromptKeepsSemantics(t *testing.T) {
++	got := sanitizeText(dshPrompt())
++	for _, keep := range []string{
++		harn,
++		"Web GUI",
++		"Tokens prefixed with @",
++		"workspace root",
++		"absolute paths identify files or directories on the host",
++	} {
+ 		if !strings.Contains(got, keep) {
+-			t.Errorf("净化误删了语义锚点 %q：%q", keep, got)
++			t.Errorf("丢了语义锚点 %q", keep)
+ 		}
+ 	}
+ }
+ 
+-// TestSanitizeIdempotent 二次净化必须不再变化（避免改写串本身又撞上另一条规则）。
++// TestSanitizeIdempotent 二次净化不再变化（目标串不会落回任何源串）。
+ func TestSanitizeIdempotent(t *testing.T) {
+-	prompt := "You are an AI agent running on DeepSeek Harness. Relative paths resolve from the workspace root;"
+-	once := sanitizeText(prompt)
+-	twice := sanitizeText(once)
+-	if once != twice {
+-		t.Errorf("净化不幂等:\n once=%q\ntwice=%q", once, twice)
++	once := sanitizeText(dshPrompt())
++	if twice := sanitizeText(once); once != twice {
++		t.Error("净化不幂等（第二次又改了）")
+ 	}
+ }
+ 
+-// TestSanitizeLeavesUnrelatedTextAlone 没有指纹的普通文本必须原样返回（零改动）。
++// TestSanitizeLeavesUnrelatedTextAlone 无指纹文本原样返回。
+ func TestSanitizeLeavesUnrelatedTextAlone(t *testing.T) {
+ 	in := "写一个 Go 的 HTTP 服务器，要求支持优雅退出。"
+ 	if got := sanitizeText(in); got != in {
+ 		t.Errorf("无关文本被改写: %q -> %q", in, got)
+ 	}
+ }
++
++// TestRealContentBlockedBodyIsClean 用**真实被上游拦下的出站请求体**回归净化管线。
++//
++// 现场：2026-12-09 00:14:47，realm=cn model=deepseek-v4.1-flash，上游 400 / code=11-128
++// "Illegal API invocation from an unapproved channel"，落盘于 data/content-blocks/。
++//
++// 为什么离线回放而不是打真上游：账号是真实凭证，反复探测既有费用、也会抬高风控画像；
++// prepareBody 是纯函数，回放它对「上游看到的字节」的证明力与真发一次等价，成本为零。
++//
++//	$env:WB2API_DUMP='D:\AI工具\WorkBuddy网关\data\content-blocks\content-block-xxx.json'
++//	go test ./internal/upstream -run TestRealContentBlockedBodyIsClean -v
++func TestRealContentBlockedBodyIsClean(t *testing.T) {
++	path := os.Getenv("WB2API_DUMP")
++	if path == "" {
++		t.Skip("未设置 WB2API_DUMP，跳过真实请求体回放")
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatalf("读请求体 %s: %v", path, err)
++	}
++	rawStr := string(raw)
++
++	found := 0
++	for _, s := range dshSources() {
++		if strings.Contains(rawStr, s) {
++			found++
++		}
++	}
++	if found == 0 {
++		t.Fatal("这份请求体里找不到任何已知触发串，回放无意义")
++	}
++	t.Logf("原始请求体命中 %d/%d 条已知触发串", found, len(dshSources()))
++
++	wire := PrepareBodyOptWithEffortsAndDefault(raw, true, nil, nil)
++	if len(wire) == 0 {
++		t.Fatal("prepareBody 返回空")
++	}
++	out := string(wire)
++
++	for _, s := range dshSources() {
++		if strings.Contains(out, s) {
++			t.Errorf("出站字节仍含触发串（长度 %d）", len(s))
++		}
++	}
++
++	var before, after struct {
++		Messages []map[string]any `json:"messages"`
++	}
++	if err := json.Unmarshal(raw, &before); err != nil {
++		t.Fatalf("原始体不是合法 JSON: %v", err)
++	}
++	if err := json.Unmarshal(wire, &after); err != nil {
++		t.Fatalf("净化后不是合法 JSON: %v", err)
++	}
++	if len(before.Messages) != len(after.Messages) {
++		t.Errorf("消息条数变了：%d → %d", len(before.Messages), len(after.Messages))
++	}
++	if len(after.Messages) > 0 {
++		b0, a0 := textLen(before.Messages[0]), textLen(after.Messages[0])
++		if b0 > 0 && float64(a0)/float64(b0) < 0.98 {
++			t.Errorf("首条消息体量从 %d 掉到 %d，疑似误删（应只换词）", b0, a0)
++		}
++		if r, _ := after.Messages[0]["role"].(string); r != "system" {
++			t.Errorf("首条 role 应为 system（developer 归一），实际 %q", r)
++		}
++	}
++}
++
++// textLen 取消息文本长度（string 或 text part 数组）。
++func textLen(m map[string]any) int {
++	switch c := m["content"].(type) {
++	case string:
++		return len(c)
++	case []any:
++		n := 0
++		for _, p := range c {
++			if pm, ok := p.(map[string]any); ok {
++				if s, ok := pm["text"].(string); ok {
++					n += len(s)
++				}
++			}
++		}
++		return n
++	}
++	return 0
++}
