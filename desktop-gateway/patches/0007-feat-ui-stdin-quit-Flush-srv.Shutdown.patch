@@ -1,7 +1,7 @@
 From fad70ae035e904e1da722c14601308071bdae1df Mon Sep 17 00:00:00 2001
 From: desktop port <port@local>
 Date: Tue, 8 Dec 2026 23:25:48 +0800
-Subject: [PATCH 07/11] =?UTF-8?q?feat(ui):=20=E5=81=9C=E6=AD=A2=E7=BD=91?=
+Subject: [PATCH 07/12] =?UTF-8?q?feat(ui):=20=E5=81=9C=E6=AD=A2=E7=BD=91?=
  =?UTF-8?q?=E5=85=B3=E6=94=B9=E4=B8=BA=E4=BC=98=E9=9B=85=E9=80=80=E5=87=BA?=
  =?UTF-8?q?=EF=BC=88stdin=20quit=20=E2=86=92=20Flush=20=E6=B1=A0=20?=
  =?UTF-8?q?=E2=86=92=20srv.Shutdown=EF=BC=89?=

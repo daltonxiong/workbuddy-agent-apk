@@ -1,0 +1,837 @@
+From 879d279a7aa03f7b182b7c069cd2597bdd97d427 Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Thu, 10 Dec 2026 17:24:33 +0800
+Subject: [PATCH 12/12] =?UTF-8?q?feat(ui):=20=E5=9B=BE=E5=BD=A2=E5=A4=96?=
+ =?UTF-8?q?=E5=A3=B3=E6=94=AF=E6=8C=81=E3=80=8C=E5=AF=BC=E5=85=A5=E5=87=AD?=
+ =?UTF-8?q?=E8=AF=81=E3=80=8D=E2=80=94=E2=80=94=E5=85=88=E5=A4=87=E5=87=AD?=
+ =?UTF-8?q?=E8=AF=81=E3=80=81=E5=86=8D=E5=90=AF=E5=8A=A8=E7=BD=91=E5=85=B3?=
+ =?UTF-8?q?=EF=BC=88=E8=A1=A5=E4=B8=81=200012=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+背景：auth_dir 只在网关启动时扫描一次（面板也把它列为「需重启字段」）。此前加账号必须
+「先起网关 → 面板导入 → 重启」，对一个刚拿到凭证、还没启动的场景很绕。
+
+改动：
+- internal/panel/import_file.go：新增文件级导入 panel.ImportAccountsToDir(authDir, raw)，
+  复用既有 parseImportAccounts（cockpit 扁平数组 / 面板单账号 / 面板批量嵌套数组都吃），
+  落成 auths/workbuddy-<uid>.json；不依赖 Pool/Upstream，因此网关没跑也能用。
+  安全：uid 只允许 [A-Za-z0-9_-]，拒绝 ../ 路径穿越；同 uid 覆盖不产生副本；失败不留文件。
+- cmd/server/ui_import_windows.go：系统「打开文件」对话框（GetOpenFileNameW）、窗口拖放
+  （WM_DROPFILES）、导入结果回显、运行中提示「重启网关才进池」。
+  另加 WB2API_UI_IMPORT_ONCE 调试钩子（启动即导入指定文件），便于自动化/远程协助。
+- cmd/server/ui_windows.go：新增「导入凭证」按钮；状态栏显示「本地凭证 N 个」；
+  未导入凭证时提示「点导入凭证或用拖拽导入」。
+- 测试：
+  · TestOpenFileNameWLayout 断言 OPENFILENAMEW 的 x64 尺寸=152 及关键字段偏移。
+    这个必须测：结构体字段错位时 GetOpenFileNameW 只返回 FALSE、不报错，症状是「点导入没反应」。
+  · TestImportThenLoadDir 断言「外壳写出的文件」能被启动时的 auth.LoadDir 直接读成账号
+    ——即「先导入后启动」的核心保证。
+  · panel 侧覆盖：嵌套形/扁平形/坏数据/路径穿越/同 uid 覆盖。
+
+验证：go test ./... 17 包全绿；控制台版冒烟（起→listening→停止）正常；
+图形外壳在隔离配置下导入 3 条 → 写入 2、跳过 1，日志与状态栏计数一致。
+---
+ cmd/server/ui_import_windows.go      | 220 +++++++++++++++++++++++++++
+ cmd/server/ui_import_windows_test.go | 126 +++++++++++++++
+ cmd/server/ui_windows.go             |  66 +++++++-
+ internal/panel/import_file.go        | 115 ++++++++++++++
+ internal/panel/import_file_test.go   | 144 ++++++++++++++++++
+ 5 files changed, 666 insertions(+), 5 deletions(-)
+ create mode 100644 cmd/server/ui_import_windows.go
+ create mode 100644 cmd/server/ui_import_windows_test.go
+ create mode 100644 internal/panel/import_file.go
+ create mode 100644 internal/panel/import_file_test.go
+
+diff --git a/cmd/server/ui_import_windows.go b/cmd/server/ui_import_windows.go
+new file mode 100644
+index 0000000..b5740a7
+--- /dev/null
++++ b/cmd/server/ui_import_windows.go
+@@ -0,0 +1,220 @@
++//go:build windows
++
++package main
++
++// 凭证导入（图形外壳侧）：文件对话框 / 拖放 / 落盘 / 结果回显。
++//
++// 为什么放在外壳而不是面板：auth_dir 只在网关**启动时**扫描一次（panel 里也把它列为
++// 「需重启字段」）。把导入做在外壳，就能「先备好凭证，再启动网关」，省掉
++// 「先起网关 → 面板导入 → 重启」这一圈；网关没跑时也能用。
++//
++// 落盘口径与面板「导入 JSON」完全一致（同一个 panel.ImportAccountsToDir）：
++// cockpit 扁平数组 / 面板单账号对象 / 面板批量嵌套数组 都吃，写出来的文件就是
++// auths/workbuddy-<uid>.json，启动时 auth.LoadDir 直接读到。
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"unicode/utf16"
++	"unsafe"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
++)
++
++// 下面几个是本文件用到的薄包装：让 Win32 调用读起来干净，也避免和 ui_windows.go 里的
++// 同名符号抢作用域（该文件已有 mustUTF16）。
++
++// utf16ToString 把 Win32 写回的 UTF-16 缓冲转成 Go 字符串（遇首个 NUL 截止）。
++func utf16ToString(buf []uint16) string {
++	for i, v := range buf {
++		if v == 0 {
++			return string(utf16Decode(buf[:i]))
++		}
++	}
++	return string(utf16Decode(buf))
++}
++
++func utf16Decode(b []uint16) []rune { return utf16.Decode(b) }
++
++// unsafePointer 取任意值的地址（Win32 结构体传参用）。
++func unsafePointer(p any) uintptr { return uintptr(unsafe.Pointer(&p)) }
++
++// unsafeSizeofOpenFileNameW 返回结构体尺寸，供 lStructSize 使用。
++func unsafeSizeofOpenFileNameW() uintptr { return unsafe.Sizeof(openFileNameW{}) }
++
++// jsonUnmarshalOK 只关心「能否解析」的场景（读配置里的 auth_dir）。
++func jsonUnmarshalOK(raw []byte, v any) bool { return json.Unmarshal(raw, v) == nil }
++
++var _ = syscall.UTF16ToString // 保留 syscall 引用的说明：本文件全部走手写 UTF-16 解码
++
++// readAuthDir 从 config.json 取 auth_dir，并解析成绝对路径（相对配置所在目录）。
++func readAuthDir(cfgPath string) string {
++	raw, err := os.ReadFile(cfgPath)
++	if err != nil {
++		return filepath.Join(filepath.Dir(cfgPath), "auths")
++	}
++	var c struct {
++		AuthDir string `json:"auth_dir"`
++	}
++	dir := "./auths"
++	if jsonUnmarshalOK(raw, &c) && strings.TrimSpace(c.AuthDir) != "" {
++		dir = c.AuthDir
++	}
++	if filepath.IsAbs(dir) {
++		return dir
++	}
++	return filepath.Join(filepath.Dir(cfgPath), dir)
++}
++
++// countAuths 统计 auths 目录里已就绪的账号文件数（workbuddy*.json）。
++func countAuths(dir string) int {
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		return 0
++	}
++	n := 0
++	for _, e := range entries {
++		name := e.Name()
++		if e.IsDir() || !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
++			continue
++		}
++		n++
++	}
++	return n
++}
++
++// chooseImportFile 弹出系统「打开文件」对话框，返回选中的路径（取消返回空串）。
++func chooseImportFile(hwnd uintptr) string {
++	const maxPath = 32768
++	buf := make([]uint16, maxPath)
++	// 过滤器：成对的双 NUL 结尾（"描述\0模式\0" 重复，"..."\0\0"）
++	filter := strings.Join([]string{
++		"凭据 JSON (*.json)", "*.json",
++		"所有文件 (*.*)", "*.*",
++	}, "\x00") + "\x00\x00"
++
++	ofn := openFileNameW{
++		Owner:       hwnd,
++		Filter:      mustUTF16(filter),
++		File:        &buf[0],
++		MaxFile:     maxPath,
++		FilterIndex: 1,
++		Title:       mustUTF16("选择要导入的凭据 JSON（手机端导出 / cockpit tools 导出）"),
++		Flags:       ofnFileMustExist | ofnPathMustExist | ofnExplorer | ofnNoChangeDir,
++		DefExt:      mustUTF16("json"),
++	}
++	ofn.StructSize = uint32(unsafeSizeofOpenFileNameW())
++	ok, _, _ := procGetOpenFileNameW.Call(uintptr(unsafePointer(&ofn)))
++	if ok == 0 {
++		return ""
++	}
++	return utf16ToString(buf)
++}
++
++// importCredDialog 点「导入凭证」：选文件 → 导入。
++func importCredDialog() {
++	path := chooseImportFile(ui.hwnd)
++	if path == "" {
++		ui.appendLog("[ui] 已取消导入（未选择文件）。也可以把 JSON 直接拖进窗口。")
++	}
++	importCredPath(path)
++}
++
++// handleDroppedFiles 处理把 JSON 拖进窗口（可一次拖多个）。
++func handleDroppedFiles(drop uintptr) {
++	count, _, _ := procDragQueryFileW.Call(drop, 0xFFFFFFFF, 0, 0)
++	for i := uintptr(0); i < count; i++ {
++		buf := make([]uint16, 32768)
++		n, _, _ := procDragQueryFileW.Call(drop, i, uintptr(unsafePointer(&buf[0])), 32768)
++		if n == 0 {
++			continue
++		}
++		importCredPath(utf16ToString(buf))
++	}
++	procDragFinish.Call(drop)
++}
++
++// importCredPath 导入一个文件并把结果写进窗口日志。
++func importCredPath(path string) {
++	ui.appendLog("[ui] 导入凭据：" + path)
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		ui.appendLog("[ui]   读取失败：" + err.Error())
++		return
++	}
++
++	dir := ui.authDir
++	if strings.TrimSpace(dir) == "" {
++		dir = readAuthDir(ui.cfgPath)
++	}
++	before := countAuths(dir)
++
++	res, err := panel.ImportAccountsToDir(dir, raw)
++	if err != nil {
++		ui.appendLog("[ui]   导入失败：" + err.Error())
++		for _, e := range res.Errors {
++			ui.appendLog("[ui]     · " + e)
++		}
++		return
++	}
++
++	after := countAuths(dir)
++	ui.appendLog("")
++	ui.appendLog("[ui]   共 " + itoa(res.Total) + " 条，写入 " + itoa(res.Imported) + " 个，跳过 " + itoa(res.Skipped) + " 个")
++	if res.Skipped > 0 {
++		limit := len(res.Errors)
++		if limit > 5 {
++			limit = 5
++		}
++		for _, e := range res.Errors[:limit] {
++			ui.appendLog("[ui]     · " + e)
++		}
++		if len(res.Errors) > limit {
++			ui.appendLog("[ui]     · …还有 " + itoa(len(res.Errors)-limit) + " 条，见面板「运行日志」")
++		}
++	}
++	ui.appendLog("[ui]   凭据目录：" + dir + "（现有 " + itoa(after) + " 个账号文件，本次 +" + itoa(after-before) + "）")
++
++	if ui.running() {
++		ui.appendLog("[ui]   网关正在运行：新导入的账号要**重启网关**才会进池（点「停止网关」再「启动网关」）")
++	} else {
++		ui.appendLog("[ui]   网关尚未启动：现在点「启动网关」即可连同这些账号一起加载")
++	}
++	refreshUI()
++}
++
++// itoa 小工具：避免为一次格式化引入 strconv 到 UI 文件里再污染 import 列表。
++func itoa(n int) string {
++	if n == 0 {
++		return "0"
++	}
++	neg := n < 0
++	if neg {
++		n = -n
++	}
++	var b [20]byte
++	i := len(b)
++	for n > 0 {
++		i--
++		b[i] = byte('0' + n%10)
++		n /= 10
++	}
++	if neg {
++		i--
++		b[i] = '-'
++	}
++	return string(b[i:])
++}
++
++// MaybeAutoImport 调试/无人值守钩子：设置了 WB2API_UI_IMPORT_ONCE 时，外壳启动后自动导入该文件。
++// 用于「先备凭证再启动」的自动化验证，也方便远程帮用户导入（不必让用户点对话框）。
++func MaybeAutoImport() {
++	p := strings.TrimSpace(os.Getenv("WB2API_UI_IMPORT_ONCE"))
++	if p == "" {
++		return
++	}
++	importCredPath(p)
++}
+diff --git a/cmd/server/ui_import_windows_test.go b/cmd/server/ui_import_windows_test.go
+new file mode 100644
+index 0000000..3c0049e
+--- /dev/null
++++ b/cmd/server/ui_import_windows_test.go
+@@ -0,0 +1,126 @@
++//go:build windows
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"unsafe"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
++	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
++)
++
++// TestOpenFileNameWLayout Windows 的 OPENFILENAMEW 在 x64 上是 152 字节。
++// 这个断言是必要的：字段顺序/宽度写错时 GetOpenFileNameW 只是返回 FALSE，
++// 不抛任何错误——「点导入没反应」这种最难查的问题就是它引起的。
++func TestOpenFileNameWLayout(t *testing.T) {
++	if got := unsafe.Sizeof(openFileNameW{}); got != 152 {
++		t.Fatalf("openFileNameW 尺寸 = %d，应为 152", got)
++	}
++	// 关键字段偏移（x64 SDK）：lpstrFile=48、nMaxFile=56、Flags=96、lpstrDefExt=104
++	var s openFileNameW
++	if off := unsafe.Offsetof(s.File); off != 48 {
++		t.Errorf("File 偏移 %d，应为 48", off)
++	}
++	if off := unsafe.Offsetof(s.MaxFile); off != 56 {
++		t.Errorf("MaxFile 偏移 %d，应为 56", off)
++	}
++	if off := unsafe.Offsetof(s.Flags); off != 96 {
++		t.Errorf("Flags 偏移 %d，应为 96", off)
++	}
++	if off := unsafe.Offsetof(s.DefExt); off != 104 {
++		t.Errorf("DefExt 偏移 %d，应为 104", off)
++	}
++}
++
++// TestReadAuthDir 相对路径按「配置文件所在目录」解析，绝对路径原样返回。
++func TestReadAuthDir(t *testing.T) {
++	dir := t.TempDir()
++	cfg := filepath.Join(dir, "config.json")
++
++	// 缺字段 → 默认 ./auths
++	if err := os.WriteFile(cfg, []byte(`{"listen":"127.0.0.1:7863"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got, want := readAuthDir(cfg), filepath.Join(dir, "auths"); got != want {
++		t.Errorf("默认值：%q，应为 %q", got, want)
++	}
++
++	// 相对路径
++	if err := os.WriteFile(cfg, []byte(`{"auth_dir":"./creds"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got, want := readAuthDir(cfg), filepath.Join(dir, "creds"); got != want {
++		t.Errorf("相对路径：%q，应为 %q", got, want)
++	}
++
++	// 绝对路径
++	abs := filepath.Join(dir, "abs-creds")
++	if err := os.WriteFile(cfg, []byte(`{"auth_dir":"`+filepath.ToSlash(abs)+`"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got := readAuthDir(cfg); filepath.Clean(got) != filepath.Clean(abs) {
++		t.Errorf("绝对路径：%q，应为 %q", got, abs)
++	}
++
++	// 配置文件不存在 → 退回配置目录下的 auths（不 panic）
++	if got, want := readAuthDir(filepath.Join(dir, "nope", "config.json")), filepath.Join(dir, "nope", "auths"); got != want {
++		t.Errorf("缺配置：%q，应为 %q", got, want)
++	}
++}
++
++// TestCountAuths 只数 workbuddy*.json，忽略目录/其它文件。
++func TestCountAuths(t *testing.T) {
++	dir := t.TempDir()
++	for _, n := range []string{"workbuddy-a.json", "workbuddy-b.json", "notes.txt", ".wb2api.lock"} {
++		if err := os.WriteFile(filepath.Join(dir, n), []byte("{}"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.MkdirAll(filepath.Join(dir, "workbuddy-dir.json"), 0o750); err != nil {
++		t.Fatal(err)
++	}
++	if got := countAuths(dir); got != 2 {
++		t.Errorf("countAuths = %d，应为 2", got)
++	}
++	if got := countAuths(filepath.Join(dir, "missing")); got != 0 {
++		t.Errorf("不存在的目录应返回 0，得到 %d", got)
++	}
++}
++
++// TestImportThenLoadDir 这是「先导入凭证、后启动网关」的核心保证：
++// 外壳导入写出的文件，必须能被启动时的 auth.LoadDir 直接读成账号。
++func TestImportThenLoadDir(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "auths")
++	raw := `[
++	  {"auth":{"accessToken":"at-1","refreshToken":"rt-1","expiresAt":1790000000,
++	           "domain":"www.codebuddy.cn","realm":"cn"},
++	   "account":{"uid":"uid-1","nickname":"一号"}},
++	  {"auth":{"accessToken":"at-2","refreshToken":"rt-2","expiresAt":1790000001,
++	           "domain":"www.workbuddy.ai","realm":"global"},
++	   "account":{"uid":"uid-2","nickname":"二号"}}
++	]`
++	res, err := panel.ImportAccountsToDir(dir, []byte(raw))
++	if err != nil || res.Imported != 2 {
++		t.Fatalf("导入失败: %v %+v", err, res)
++	}
++
++	loaded, err := auth.LoadDir(dir)
++	if err != nil {
++		t.Fatalf("LoadDir 失败: %v", err)
++	}
++	if len(loaded) != 2 {
++		t.Fatalf("LoadDir 读到 %d 个账号，应为 2", len(loaded))
++	}
++	uids := map[string]bool{}
++	for _, a := range loaded {
++		uids[a.UID] = true
++	}
++	for _, want := range []string{"uid-1", "uid-2"} {
++		if !uids[want] {
++			t.Errorf("启动加载缺账号 %s", want)
++		}
++	}
++}
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+index a9996e2..bf2d809 100644
+--- a/cmd/server/ui_windows.go
++++ b/cmd/server/ui_windows.go
+@@ -41,6 +41,7 @@ var (
+ 	user32   = syscall.NewLazyDLL("user32.dll")
+ 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
+ 	shell32  = syscall.NewLazyDLL("shell32.dll")
++	comdlg32 = syscall.NewLazyDLL("comdlg32.dll")
+ 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+ 
+ 	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
+@@ -67,8 +68,12 @@ var (
+ 	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
+ 	procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
+ 
+-	procShellNotifyIcon = shell32.NewProc("Shell_NotifyIconW")
+-	procShellExecuteW   = shell32.NewProc("ShellExecuteW")
++	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
++	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
++	procGetOpenFileNameW = comdlg32.NewProc("GetOpenFileNameW")
++	procDragAcceptFiles  = shell32.NewProc("DragAcceptFiles")
++	procDragQueryFileW   = shell32.NewProc("DragQueryFileW")
++	procDragFinish       = shell32.NewProc("DragFinish")
+ 
+ 	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
+ 	procCreateMutexW             = kernel32.NewProc("CreateMutexW")
+@@ -131,6 +136,11 @@ const (
+ 	idcArrow           = 32512
+ 	defaultGuiFont     = 17
+ 	createNoWindow     = 0x08000000
++	wmDropFiles        = 0x0233
++	ofnFileMustExist   = 0x00001000
++	ofnPathMustExist   = 0x00000800
++	ofnExplorer        = 0x00080000
++	ofnNoChangeDir     = 0x00000008
+ )
+ 
+ var (
+@@ -143,6 +153,7 @@ var (
+ 	idPanel      = uint16(203)
+ 	idHide       = uint16(204)
+ 	idCopy       = uint16(205)
++	idImport     = uint16(206)
+ 	trayCmdShow  = 1
+ 	trayCmdStart = 2
+ 	trayCmdStop  = 3
+@@ -202,6 +213,35 @@ type notifyIconData struct {
+ 	HBalloonIcon     uintptr
+ }
+ 
++// openFileNameW 对应 Win32 OPENFILENAMEW（x64 sizeof=152）。
++// 字段顺序/对齐必须与 SDK 一致：nFileOffset 与 nFileExtension 都是 WORD（各 2 字节），
++// 写成一个 uint32 会让后续指针全部错位，GetOpenFileNameW 直接返回 FALSE（没有报错）。
++type openFileNameW struct {
++	StructSize      uint32
++	Owner           uintptr
++	Instance        uintptr
++	Filter          *uint16
++	CustomFilter    *uint16
++	MaxCustomFilter uint32
++	FilterIndex     uint32
++	File            *uint16
++	MaxFile         uint32
++	FileTitle       *uint16
++	MaxFileTitle    uint32
++	InitialDir      *uint16
++	Title           *uint16
++	Flags           uint32
++	FileOffset      uint16
++	FileExtension   uint16
++	DefExt          *uint16
++	CustData        uintptr
++	Hook            uintptr
++	TemplateName    *uint16
++	ReservedPtr     uintptr
++	ReservedInt     uint32
++	FlagsEx         uint32
++}
++
+ func mustUTF16(s string) *uint16 {
+ 	p, err := syscall.UTF16PtrFromString(s)
+ 	if err != nil {
+@@ -224,6 +264,7 @@ type uiState struct {
+ 	cfgPath string
+ 	apiKey  string
+ 	keyCtl  uintptr
++	authDir string // 当前生效的 auth_dir（导入凭证时落盘位置）
+ 	child   *exec.Cmd
+ 	stdin   io.WriteCloser
+ 	childAt time.Time
+@@ -566,17 +607,22 @@ func refreshUI() {
+ 	listen := ui.listen
+ 	ui.mu.Unlock()
+ 
++	creds := countAuths(ui.authDir)
++
+ 	var status, detail string
+ 	switch {
+ 	case !running:
+ 		status = "已停止"
+-		detail = "点「启动网关」开始；配置：" + ui.cfgPath
++		detail = fmt.Sprintf("点「启动网关」开始 · 本地凭证 %d 个 · 配置：%s", creds, ui.cfgPath)
++		if creds == 0 {
++			detail = "点「导入凭证」或用拖拽导入 JSON，然后再启动 · 配置：" + ui.cfgPath
++		}
+ 	case up && healthy > 0:
+ 		status = fmt.Sprintf("运行中 · %d/%d 个账号可用", healthy, total)
+-		detail = fmt.Sprintf("监听 %s · 已运行 %s", listen, time.Since(startedAt).Round(time.Second))
++		detail = fmt.Sprintf("监听 %s · 已运行 %s · 本地凭证 %d 个", listen, time.Since(startedAt).Round(time.Second), creds)
+ 	case up:
+ 		status = "运行中 · 暂无可用账号"
+-		detail = fmt.Sprintf("监听 %s · 已运行 %s（0/%d，去面板添加账号）", listen, time.Since(startedAt).Round(time.Second), total)
++		detail = fmt.Sprintf("监听 %s · 已运行 %s（0/%d：点「导入凭证」导入后重启网关）", listen, time.Since(startedAt).Round(time.Second), total)
+ 	default:
+ 		status = "启动中…（或网关无响应）"
+ 		detail = fmt.Sprintf("监听 %s · %s", listen, lastErr)
+@@ -610,6 +656,8 @@ func wndProc(hwnd uintptr, m uint32, wparam, lparam uintptr) uintptr {
+ 			go ui.stopGateway()
+ 		case idPanel:
+ 			ui.openPanel()
++		case idImport:
++			go importCredDialog()
+ 		case idHide:
+ 			procShowWindow.Call(hwnd, swHide)
+ 		case idCopy:
+@@ -627,6 +675,9 @@ func wndProc(hwnd uintptr, m uint32, wparam, lparam uintptr) uintptr {
+ 	case wmClose:
+ 		procShowWindow.Call(hwnd, swHide) // 关窗不退出，网关继续跑
+ 		return 0
++	case wmDropFiles:
++		handleDroppedFiles(lparam)
++		return 0
+ 	case wmTimer:
+ 		if wparam == uintptr(timerRefresh) {
+ 			refreshUI()
+@@ -685,6 +736,7 @@ func runUI(cfgPath string, startInTray bool) {
+ 	ui.cfgPath = cfgPath
+ 	ui.listen = readListen(cfgPath)
+ 	ui.apiKey = readApiKey(cfgPath)
++	ui.authDir = readAuthDir(cfgPath)
+ 	if f, err := os.OpenFile(filepath.Join(filepath.Dir(cfgPath), "gateway.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+ 		ui.logFile = f
+ 	}
+@@ -746,6 +798,7 @@ func runUI(cfgPath string, startInTray bool) {
+ 	ui.btnStop = mk("BUTTON", "停止网关", bsPushButton, 126, 76, 100, 30, idStop)
+ 	mk("BUTTON", "打开面板", bsPushButton, 234, 76, 100, 30, idPanel)
+ 	mk("BUTTON", "隐藏到托盘", bsPushButton, 342, 76, 110, 30, idHide)
++	mk("BUTTON", "导入凭证", bsPushButton, 460, 76, 110, 30, idImport)
+ 	mk("STATIC", "API Key：", ssLeft, 18, 116, 64, 24, 0)
+ 	ui.keyCtl = mk("EDIT", ui.apiKey, esReadOnly|wsBorder, 88, 116, 560, 24, idKey)
+ 	mk("BUTTON", "复制", bsPushButton, 656, 114, 64, 28, idCopy)
+@@ -763,6 +816,9 @@ func runUI(cfgPath string, startInTray bool) {
+ 	}
+ 	procSetTimer.Call(hwnd, uintptr(timerRefresh), 1000, 0)
+ 	ui.appendLog("[ui] timer set")
++	procDragAcceptFiles.Call(hwnd, 1) // 允许把 JSON 直接拖进窗口
++
++	go MaybeAutoImport() // 调试钩子：WB2API_UI_IMPORT_ONCE=<json 路径> 时启动即导入
+ 	addTray(hwnd)
+ 	ui.appendLog("[ui] tray added")
+ 	if startInTray {
+diff --git a/internal/panel/import_file.go b/internal/panel/import_file.go
+new file mode 100644
+index 0000000..b74e64b
+--- /dev/null
++++ b/internal/panel/import_file.go
+@@ -0,0 +1,115 @@
++// import_file.go 文件级凭证导入（供桌面图形外壳在**网关未启动时**也能导入账号）。
++//
++// 与 HTTP 版 importCockpit 的区别，只在「不碰运行态」：
++//   - importCockpit 会顺带签到/激活/查额度并热加入池，必须网关在跑；
++//   - 本函数只把凭证按 auths/workbuddy-<uid>.json 落盘，不依赖 Pool / Upstream，
++//     因此可以在网关启动前先备好账号池（启动时 auth.LoadDir 自然读到）。
++//
++// 解析口径与 HTTP 版完全一致（同一个 parseImportAccounts）：
++// cockpit 扁平数组 / 面板单账号对象 / 面板批量嵌套数组 都吃。
++package panel
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
++)
++
++// ImportFileResult 文件导入结果。
++type ImportFileResult struct {
++	Total    int      `json:"total"`    // 文件里的账号条数
++	Imported int      `json:"imported"` // 成功落盘的
++	Skipped  int      `json:"skipped"`  // 缺字段 / uid 非法 / 写盘失败
++	Errors   []string `json:"errors"`   // 逐条原因（最多保留前 20 条）
++}
++
++// ImportAccountsToDir 把 raw（JSON）里的账号写入 dir，文件名 workbuddy-<uid>.json。
++// 返回结果与错误；只有「整体无法解析」才返回 error（单条失败计入 Skipped）。
++func ImportAccountsToDir(dir string, raw []byte) (ImportFileResult, error) {
++	res := ImportFileResult{}
++	if strings.TrimSpace(dir) == "" {
++		return res, fmt.Errorf("auth_dir 为空")
++	}
++	accounts, err := parseImportAccounts(raw)
++	if err != nil {
++		return res, fmt.Errorf("解析 JSON 失败：%w", err)
++	}
++	res.Total = len(accounts)
++	if res.Total == 0 {
++		return res, fmt.Errorf("文件里没有账号")
++	}
++	if err := os.MkdirAll(dir, 0o750); err != nil {
++		return res, fmt.Errorf("无法创建目录 %s：%w", dir, err)
++	}
++
++	note := func(format string, a ...any) {
++		if len(res.Errors) < 20 {
++			res.Errors = append(res.Errors, fmt.Sprintf(format, a...))
++		}
++	}
++
++	for _, acc := range accounts {
++		uid := strings.TrimSpace(acc.UID)
++		at := strings.TrimSpace(acc.AccessToken)
++		rt := strings.TrimSpace(acc.RefreshToken)
++		if uid == "" || at == "" {
++			res.Skipped++
++			note("缺少 uid 或 accessToken（id=%s）", acc.ID)
++			continue
++		}
++		// uid 会拼进文件名：只允许 [A-Za-z0-9_-]，避免路径穿越。
++		if !validImportUID(uid) {
++			res.Skipped++
++			note("uid 含非法字符：%s", uid)
++			continue
++		}
++
++		// realm 以文件里的显式标识优先，缺省按 domain 推断（与 HTTP 版同口径）。
++		realm := strings.TrimSpace(acc.Realm)
++		if realm == "" {
++			realm = auth.ResolveRealm("", acc.Domain)
++		}
++
++		expiresAt := acc.ExpiresAt / 1000 // cockpit 是毫秒；嵌套形解析时已归一成毫秒
++		if expiresAt <= 0 {
++			expiresAt = time.Now().Add(365 * 24 * time.Hour).Unix()
++		}
++		nickname := acc.Nickname
++		if strings.TrimSpace(nickname) == "" {
++			nickname = acc.Email
++		}
++
++		a := &auth.Auth{
++			AccessToken:  at,
++			RefreshToken: rt,
++			ExpiresAt:    expiresAt,
++			Domain:       acc.Domain,
++			UID:          uid,
++			EnterpriseID: strings.TrimSpace(acc.EnterpriseID),
++			Nickname:     nickname,
++			DeviceToken:  strings.TrimSpace(acc.DeviceToken),
++			FilePath:     filepath.Join(dir, fmt.Sprintf("workbuddy-%s.json", uid)),
++		}
++		if _, err := auth.BackfillRealmFor(a, realm); err != nil {
++			res.Skipped++
++			note("uid=%s：realm 非法（%v）", uid, err)
++			continue
++		}
++		if err := a.SaveAtomic(); err != nil {
++			res.Skipped++
++			note("uid=%s：写盘失败（%v）", uid, err)
++			continue
++		}
++		res.Imported++
++	}
++	if res.Imported == 0 {
++		b, _ := json.Marshal(res.Errors)
++		return res, fmt.Errorf("没有成功导入任何账号：%s", string(b))
++	}
++	return res, nil
++}
+diff --git a/internal/panel/import_file_test.go b/internal/panel/import_file_test.go
+new file mode 100644
+index 0000000..45e54d6
+--- /dev/null
++++ b/internal/panel/import_file_test.go
+@@ -0,0 +1,144 @@
++package panel
++
++import (
++	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// nestedJSON 一份「手机端导出」形态的 JSON（嵌套形 auth/account），两条账号 + 一条坏数据。
++const nestedJSON = `[
++  {"auth":{"accessToken":"at-1","refreshToken":"rt-1","expiresAt":1790000000,
++          "domain":"www.codebuddy.cn","realm":"cn"},
++   "account":{"uid":"uid-1","enterpriseId":"","nickname":"一号"}},
++  {"auth":{"accessToken":"at-2","refreshToken":"rt-2","expiresAt":1790000001,
++          "domain":"www.workbuddy.ai","realm":"global"},
++   "account":{"uid":"uid-2","enterpriseId":"ent-2","nickname":"二号"},
++   "device_token":"dev-2"},
++  {"auth":{"accessToken":"","refreshToken":"","expiresAt":0},"account":{"uid":"uid-3"}}
++]`
++
++// TestImportAccountsToDirWritesFiles 文件里两条有效账号 → 落成两个文件，内容能被 auth.Parse 读回。
++func TestImportAccountsToDirWritesFiles(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "auths")
++	res, err := ImportAccountsToDir(dir, []byte(nestedJSON))
++	if err != nil {
++		t.Fatalf("导入失败: %v", err)
++	}
++	if res.Total != 3 || res.Imported != 2 || res.Skipped != 1 {
++		t.Errorf("统计不符: total=%d imported=%d skipped=%d", res.Total, res.Imported, res.Skipped)
++	}
++
++	for _, uid := range []string{"uid-1", "uid-2"} {
++		p := filepath.Join(dir, "workbuddy-"+uid+".json")
++		raw, err := os.ReadFile(p)
++		if err != nil {
++			t.Fatalf("缺少文件 %s: %v", p, err)
++		}
++		a, err := authParseForTest(raw)
++		if err != nil {
++			t.Fatalf("%s 无法回读: %v", uid, err)
++		}
++		if a.UID != uid {
++			t.Errorf("%s 的 uid 读回是 %q", uid, a.UID)
++		}
++	}
++
++	// 关键：写出来的东西必须和 auths 目录里的原生格式同构（网关启动时 LoadDir 能直接吃）。
++	a, err := authParseForTest(mustRead(t, filepath.Join(dir, "workbuddy-uid-2.json")))
++	if err != nil {
++		t.Fatalf("uid-2 回读失败: %v", err)
++	}
++	if a.Realm() != "global" {
++		t.Errorf("realm 未保留: %q", a.Realm())
++	}
++	if a.DeviceToken != "dev-2" {
++		t.Errorf("device_token 未保留: %q", a.DeviceToken)
++	}
++	if a.EnterpriseID != "ent-2" {
++		t.Errorf("enterpriseId 未保留: %q", a.EnterpriseID)
++	}
++}
++
++// TestImportAccountsToDirFlatCockpit cockpit 扁平数组同样可以导入（兼容 Web 面板导出）。
++func TestImportAccountsToDirFlatCockpit(t *testing.T) {
++	dir := t.TempDir()
++	raw := `[{"uid":"u-9","access_token":"at-9","refresh_token":"rt-9","expires_at":1790000000000,
++	          "domain":"www.codebuddy.cn","nickname":"九号"}]`
++	res, err := ImportAccountsToDir(dir, []byte(raw))
++	if err != nil || res.Imported != 1 {
++		t.Fatalf("导入失败: %v %+v", err, res)
++	}
++	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u-9.json")); err != nil {
++		t.Errorf("未生成文件: %v", err)
++	}
++}
++
++// TestImportAccountsToDirRejectsBadInput 非对象/非数组、空数组、全部无效 → 返回错误且不留文件。
++func TestImportAccountsToDirRejectsBadInput(t *testing.T) {
++	cases := map[string]string{
++		"空对象":    `{}`,
++		"空数组":    `[]`,
++		"非 JSON": `not json`,
++		"全部缺字段":  `[{"account":{"uid":"x"}}]`,
++	}
++	for name, raw := range cases {
++		dir := t.TempDir()
++		if _, err := ImportAccountsToDir(dir, []byte(raw)); err == nil {
++			t.Errorf("%s 应当失败", name)
++		}
++		entries, _ := os.ReadDir(dir)
++		for _, e := range entries {
++			if strings.HasPrefix(e.Name(), "workbuddy-") {
++				t.Errorf("%s：失败时不应留下 %s", name, e.Name())
++			}
++		}
++	}
++}
++
++// TestImportAccountsToDirRejectsPathTraversal uid 里带路径片段必须被拒（防写到 auth_dir 之外）。
++func TestImportAccountsToDirRejectsPathTraversal(t *testing.T) {
++	dir := t.TempDir()
++	raw := `[{"auth":{"accessToken":"a","refreshToken":"b","expiresAt":1},"account":{"uid":"../evil"}}]`
++	res, err := ImportAccountsToDir(dir, []byte(raw))
++	if err == nil {
++		t.Fatalf("应当拒绝路径穿越 uid，却成功：%+v", res)
++	}
++	if _, statErr := os.Stat(filepath.Join(filepath.Dir(dir), "evil.json")); statErr == nil {
++		t.Error("目录外被写入了文件")
++	}
++}
++
++// TestImportAccountsToDirOverwritesSameUID 同一 uid 重复导入 → 覆盖同一文件，不产生副本。
++func TestImportAccountsToDirOverwritesSameUID(t *testing.T) {
++	dir := t.TempDir()
++	one := `{"auth":{"accessToken":"at-1","refreshToken":"rt-1","expiresAt":1790000000},"account":{"uid":"dup"}}`
++	for i := 0; i < 2; i++ {
++		if _, err := ImportAccountsToDir(dir, []byte(one)); err != nil {
++			t.Fatalf("第 %d 次导入失败: %v", i+1, err)
++		}
++	}
++	entries, _ := os.ReadDir(dir)
++	n := 0
++	for _, e := range entries {
++		if strings.HasPrefix(e.Name(), "workbuddy-") {
++			n++
++		}
++	}
++	if n != 1 {
++		t.Errorf("同 uid 应只有一个文件，实际 %d 个", n)
++	}
++}
++
++func mustRead(t *testing.T, p string) []byte {
++	t.Helper()
++	b, err := os.ReadFile(p)
++	if err != nil {
++		t.Fatalf("读 %s: %v", p, err)
++	}
++	return b
++}
++
++func authParseForTest(raw []byte) (*auth.Auth, error) { return auth.Parse(raw) }

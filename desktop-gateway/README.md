@@ -15,7 +15,7 @@
 - 补丁能一眼看出**改了手机端的哪些行为**，出问题能逐条回退；
 - 上游源码在 GitHub 与本地都可得，`build-desktop.ps1` 会自动取基线校验并打补丁。
 
-## 十一个补丁（前四个对齐手机端 CHANGELOG，其余是桌面端修复/增强）
+## 十二个补丁（前四个对齐手机端 CHANGELOG，其余是桌面端修复/增强）
 
 | 补丁 | 手机端来源 | 内容 |
 |---|---|---|
@@ -30,6 +30,7 @@
 | `0009` 图标 + 托盘 | 桌面端新增 | 内嵌 `icon.ico`（源自 `assets/brand/logo.png`）建立窗口/标题栏/托盘图标；rsrc 生成 exe 文件图标；`-tray`（默认 true）= 启动即收进托盘并弹气泡，`-tray=false` 直接显示窗口 |
 | `0010` DSH 指纹改写修复 | 桌面端修复 | 原有四条 DSH 改写**源串==目标串**（空操作），线上照样被 11-128 拦。改为按真实被拦请求体（DSH 0.2.2-rc.5）覆盖 powered by / running on / running within、through / via、which means、in relation to / from 等口径，统一改写；配元测试防「源==目标」与假通过，并用 `WB2API_DUMP` 回放真实被拦请求体验证 |
 | `0011` 11-128 触发串实测修复 | 桌面端修复 | 用真实账号逐句探针定位出三类触发（身份句 powered by/on/within/inside、@ 路径段 from、网页端定向段 through + they mean），分别改成一个词后全部 200；预检串补齐；附 `cmd/fingerprint-probe` 单账号探针工具 |
+| `0012` 图形界面「导入凭证」| 桌面端增强 | 窗口按钮 + 拖拽 JSON 直接落 `auths\workbuddy-<uid>.json`，**网关没启动也能导入**，因此可以「先备凭证、再启动」；复用面板同一个解析器（嵌套形/扁平形都吃），带路径穿越防护与同 uid 覆盖；另加 `WB2API_UI_IMPORT_ONCE` 调试钩子 |
 
 `0003` 只改「不被误拦」，`0004` 只负责「万一又被拦，留下可二分的现场」——两者配套才等于手机端
 那套防误报机制（手机端另有离线工具 `cmd/fingerprint-probe -body-file … -bisect`，本目录未包含）。
