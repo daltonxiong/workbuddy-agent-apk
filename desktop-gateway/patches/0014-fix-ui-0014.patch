@@ -1,0 +1,233 @@
+From f12221135b1602c0d02030b6491ac594391c660e Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 22 Dec 2026 00:56:11 +0800
+Subject: [PATCH 14/14] =?UTF-8?q?fix(ui):=20=E6=96=87=E4=BB=B6=E5=AF=B9?=
+ =?UTF-8?q?=E8=AF=9D=E6=A1=86=E9=9D=99=E9=BB=98=E5=A4=B1=E8=B4=A5=20+=20?=
+ =?UTF-8?q?=E5=91=BD=E4=BB=A4=E8=A1=8C=E5=AF=BC=E5=85=A5=E5=85=A5=E5=8F=A3?=
+ =?UTF-8?q?=EF=BC=88=E8=A1=A5=E4=B8=81=200014=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+r1 的「导入凭证」点了只提示已取消、不弹框：
+  func unsafePointer(p any) uintptr { return uintptr(unsafe.Pointer(&p)) } ← &p 是接口头
+  procGetOpenFileNameW.Call(uintptr(unsafePointer(&ofn)))                  ← 传错了地址
+Windows 拿到无效结构后静默返回 FALSE、不报错，被当成「用户取消」。
+修复：直接传 unsafe.Pointer(&ofn)；filter/title/defExt 用 []uint16 保存并用
+runtime.KeepAlive 保活；失败时把 CommDlgExtendedError 写进日志（不再静默）；
+对话框改在 UI 线程同步弹出（模态，自带消息泵）。
+
+另加命令行入口 `-import <json>`（与界面按钮同走 panel.ImportAccountsToDir）：
+  wb2api-panel.exe -config config.json -import 导出.json
+退出码 0 全部成功 / 2 有跳过 / 1 失败。既是脚本/无人值守入口，也让「导入」这段逻辑
+能脱离 GUI 自动化地测（本目录的自测即用此入口，避免去点不可靠的窗口消息）。
+---
+ cmd/server/import_cli.go        | 64 ++++++++++++++++++++++++++++++++
+ cmd/server/main.go              |  6 +++
+ cmd/server/ui_import_windows.go | 66 ++++++++++++++++++++++++---------
+ 3 files changed, 118 insertions(+), 18 deletions(-)
+ create mode 100644 cmd/server/import_cli.go
+
+diff --git a/cmd/server/import_cli.go b/cmd/server/import_cli.go
+new file mode 100644
+index 0000000..91fd9c7
+--- /dev/null
++++ b/cmd/server/import_cli.go
+@@ -0,0 +1,64 @@
++package main
++
++// import_cli.go 命令行导入凭证：`wb2api-panel.exe -import <json> -config <cfg>`
++//
++// 为什么单独开一条 CLI：
++//   1) 图形外壳的「导入凭证」按钮要弹系统文件对话框，那个对话框只能靠人点，自动化测试点不稳；
++//      把「解析 + 落盘」这段逻辑独立到命令行后，就能在无人值守/CI 里完整验证（本目录的自测就靠它）；
++//   2) 服务器/无人值守场景本来就没法点按钮，脚本里直接 `-import` 更合适；
++//   3) 和按钮走同一个函数（panel.ImportAccountsToDir），不存在「两条实现跑偏」的风险。
++//
++// 退出码：0 全部导入；2 部分成功（有跳过项）；1 失败。
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
++)
++
++// resolveAuthDir 把配置里的 auth_dir 解析成绝对路径（相对路径按配置文件所在目录）。
++func resolveAuthDir(cfgPath, authDir string) string {
++	if authDir == "" {
++		authDir = "./auths"
++	}
++	if filepath.IsAbs(authDir) {
++		return authDir
++	}
++	return filepath.Join(filepath.Dir(cfgPath), authDir)
++}
++
++// runImportCLI 执行一次导入，返回进程退出码。
++func runImportCLI(cfgPath, jsonPath string) int {
++	cfg, err := Load(cfgPath)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "读取配置失败：%v\n", err)
++		return 1
++	}
++	raw, err := os.ReadFile(jsonPath)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "读取凭据文件失败：%v\n", err)
++		return 1
++	}
++	dir := resolveAuthDir(cfgPath, cfg.AuthDir)
++
++	res, err := panel.ImportAccountsToDir(dir, raw)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "导入失败：%v\n", err)
++		for _, e := range res.Errors {
++			fmt.Fprintf(os.Stderr, "  · %s\n", e)
++		}
++		return 1
++	}
++
++	fmt.Printf("导入完成：共 %d 条，写入 %d 个，跳过 %d 个\n", res.Total, res.Imported, res.Skipped)
++	for _, e := range res.Errors {
++		fmt.Printf("  · %s\n", e)
++	}
++	fmt.Printf("凭据目录：%s\n", dir)
++	if res.Skipped > 0 {
++		return 2
++	}
++	return 0
++}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index e710d00..2a36806 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -56,8 +56,14 @@ func main() {
+ 	managed := flag.Bool("managed", false, "由桌面外壳托管：stdin 收到 quit 或 EOF 时优雅退出（先落盘再停机）")
+ 	// tray：图形界面启动后直接收进托盘（默认），只留托盘图标；-tray=false 则直接显示窗口。
+ 	startInTray := flag.Bool("tray", true, "图形界面启动时直接最小化到托盘（默认 true）；-tray=false 直接显示窗口")
++	// importJSON：只导入凭证后退出（不启动网关），供「先备凭证、再启动」与脚本化/无人值守使用。
++	importJSON := flag.String("import", "", "把指定 JSON 的凭证导入 auth_dir 后退出（不启动网关）；退出码 0 全部成功 / 2 有跳过 / 1 失败")
+ 	flag.Parse()
+ 
++	if *importJSON != "" {
++		os.Exit(runImportCLI(*cfgPath, *importJSON))
++	}
++
+ 	if *showUI {
+ 		runUI(*cfgPath, *startInTray)
+ 		return
+diff --git a/cmd/server/ui_import_windows.go b/cmd/server/ui_import_windows.go
+index b5740a7..6ca938a 100644
+--- a/cmd/server/ui_import_windows.go
++++ b/cmd/server/ui_import_windows.go
+@@ -16,6 +16,7 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"strings"
+ 	"syscall"
+ 	"unicode/utf16"
+@@ -37,12 +38,7 @@ func utf16ToString(buf []uint16) string {
+ 	return string(utf16Decode(buf))
+ }
+ 
+-func utf16Decode(b []uint16) []rune { return utf16.Decode(b) }
+-
+-// unsafePointer 取任意值的地址（Win32 结构体传参用）。
+-func unsafePointer(p any) uintptr { return uintptr(unsafe.Pointer(&p)) }
+-
+-// unsafeSizeofOpenFileNameW 返回结构体尺寸，供 lStructSize 使用。
++func utf16Decode(b []uint16) []rune      { return utf16.Decode(b) }
+ func unsafeSizeofOpenFileNameW() uintptr { return unsafe.Sizeof(openFileNameW{}) }
+ 
+ // jsonUnmarshalOK 只关心「能否解析」的场景（读配置里的 auth_dir）。
+@@ -89,29 +85,44 @@ func countAuths(dir string) int {
+ // chooseImportFile 弹出系统「打开文件」对话框，返回选中的路径（取消返回空串）。
+ func chooseImportFile(hwnd uintptr) string {
+ 	const maxPath = 32768
+-	buf := make([]uint16, maxPath)
+-	// 过滤器：成对的双 NUL 结尾（"描述\0模式\0" 重复，"..."\0\0"）
+-	filter := strings.Join([]string{
++	fileBuf := make([]uint16, maxPath)
++
++	// 过滤器：成对的双 NUL 结尾。用 []uint16 而不是 *uint16 保存，确保整个调用期间不被回收。
++	filter := utf16FromString(strings.Join([]string{
+ 		"凭据 JSON (*.json)", "*.json",
+ 		"所有文件 (*.*)", "*.*",
+-	}, "\x00") + "\x00\x00"
++	}, "\x00"))
++	// 过滤器必须以双 NUL 结尾（每个「描述/模式」用单 NUL 分隔）。
++	filter = append(filter, 0, 0)
++	title := append(utf16FromString("选择要导入的凭据 JSON（手机端导出 / 面板导出）"), 0)
++	defExt := append(utf16FromString("json"), 0)
+ 
+ 	ofn := openFileNameW{
+ 		Owner:       hwnd,
+-		Filter:      mustUTF16(filter),
+-		File:        &buf[0],
++		Filter:      &filter[0],
++		File:        &fileBuf[0],
+ 		MaxFile:     maxPath,
+ 		FilterIndex: 1,
+-		Title:       mustUTF16("选择要导入的凭据 JSON（手机端导出 / cockpit tools 导出）"),
++		Title:       &title[0],
+ 		Flags:       ofnFileMustExist | ofnPathMustExist | ofnExplorer | ofnNoChangeDir,
+-		DefExt:      mustUTF16("json"),
++		DefExt:      &defExt[0],
+ 	}
+-	ofn.StructSize = uint32(unsafeSizeofOpenFileNameW())
+-	ok, _, _ := procGetOpenFileNameW.Call(uintptr(unsafePointer(&ofn)))
++	ofn.StructSize = uint32(unsafe.Sizeof(ofn))
++
++	// 必须传结构体本身的地址：早先包了一层 func(p any) 取 &p，拿到的是接口头地址，
++	// GetOpenFileNameW 会静默返回 FALSE（不报错），表现就是「点导入没反应」。
++	ok, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
++	runtime.KeepAlive(fileBuf)
++	runtime.KeepAlive(filter)
++	runtime.KeepAlive(title)
++	runtime.KeepAlive(defExt)
+ 	if ok == 0 {
++		if code, _, _ := procCommDlgExtendedError.Call(); code != 0 {
++			ui.appendLog("[ui] 打开文件对话框失败（CommDlgExtendedError=0x" + hex16(code) + "）")
++		}
+ 		return ""
+ 	}
+-	return utf16ToString(buf)
++	return utf16ToString(fileBuf)
+ }
+ 
+ // importCredDialog 点「导入凭证」：选文件 → 导入。
+@@ -128,7 +139,7 @@ func handleDroppedFiles(drop uintptr) {
+ 	count, _, _ := procDragQueryFileW.Call(drop, 0xFFFFFFFF, 0, 0)
+ 	for i := uintptr(0); i < count; i++ {
+ 		buf := make([]uint16, 32768)
+-		n, _, _ := procDragQueryFileW.Call(drop, i, uintptr(unsafePointer(&buf[0])), 32768)
++		n, _, _ := procDragQueryFileW.Call(drop, i, uintptr(unsafe.Pointer(&buf[0])), 32768)
+ 		if n == 0 {
+ 			continue
+ 		}
+@@ -218,3 +229,22 @@ func MaybeAutoImport() {
+ 	}
+ 	importCredPath(p)
+ }
++
++// utf16FromString 转 UTF-16 但**不加**结尾 NUL（过滤器要自己控制 NUL 数量）。
++func utf16FromString(s string) []uint16 { return utf16.Encode([]rune(s)) }
++
++// hex16 把 CommDlgExtendedError 之类的返回码打成 0x... 便于排查。
++func hex16(v uintptr) string {
++	const digits = "0123456789abcdef"
++	if v == 0 {
++		return "0"
++	}
++	var b []byte
++	for ; v > 0; v >>= 4 {
++		b = append([]byte{digits[v&0xF]}, b...)
++	}
++	if len(b)%2 == 1 {
++		b = append([]byte{digits[0]}, b...)
++	}
++	return string(b)
++}

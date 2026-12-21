@@ -1,0 +1,198 @@
+From 2113cef528f2c176ea005d832044cd5a37948dab Mon Sep 17 00:00:00 2001
+From: desktop port <port@local>
+Date: Tue, 22 Dec 2026 00:55:47 +0800
+Subject: [PATCH 13/14] =?UTF-8?q?feat(ui):=20=E4=B8=BB=E7=95=8C=E9=9D=A2?=
+ =?UTF-8?q?=20API=20Key=20=E4=B8=8A=E4=B8=80=E8=A1=8C=E6=98=BE=E7=A4=BA?=
+ =?UTF-8?q?=E3=80=8CAPI=20=E5=9C=B0=E5=9D=80=E3=80=8D=E5=B9=B6=E6=94=AF?=
+ =?UTF-8?q?=E6=8C=81=E5=A4=8D=E5=88=B6=EF=BC=88=E8=A1=A5=E4=B8=81=200013?=
+ =?UTF-8?q?=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用户要填 base_url，不用再去拼端口/翻 README。
+
+- uiState 加 apiURL + urlCtl；值由 listen 推导：apiBaseURL(listen) →
+  http://<host>:<port>/v1；通配监听（0.0.0.0 / [::] / :port）显示 127.0.0.1，
+  端口跟着配置走（用户能把 7863 改掉）。
+- 布局：窗口 800x600 → 800x640；
+  【API 地址：只读框 + 复制按钮】插入在 API Key 行之上，
+  API Key 行 116→148、日志标题 152→184、日志框 176→208（底部 572 仍在客户区内）。
+- 复用既有 setClipboardText（CF_UNICODETEXT），成功写日志
+  「API 地址已复制到剪贴板：http://…」。
+- TestAPIBaseURL 覆盖 127.0.0.1 / 0.0.0.0 / :port / [::] / localhost / 局域网 IP / [::1] / 空串。
+---
+ cmd/server/ui_url_windows.go      | 36 +++++++++++++++++++++++++++
+ cmd/server/ui_url_windows_test.go | 24 ++++++++++++++++++
+ cmd/server/ui_windows.go          | 41 +++++++++++++++++++++----------
+ 3 files changed, 88 insertions(+), 13 deletions(-)
+ create mode 100644 cmd/server/ui_url_windows.go
+ create mode 100644 cmd/server/ui_url_windows_test.go
+
+diff --git a/cmd/server/ui_url_windows.go b/cmd/server/ui_url_windows.go
+new file mode 100644
+index 0000000..c03fa4e
+--- /dev/null
++++ b/cmd/server/ui_url_windows.go
+@@ -0,0 +1,36 @@
++//go:build windows
++
++package main
++
++// 主界面上的「API 地址」一行：给客户端填 base_url 用的 OpenAI 兼容地址。
++// 值由 listen 推导，不要写死端口（用户可能把 7863 改成别的）。
++
++import (
++	"net"
++	"strings"
++)
++
++// apiBaseURL 把监听地址（如 "127.0.0.1:7863"、"0.0.0.0:7863"、":7863"）转成客户端可用的 base_url。
++// 通配监听（0.0.0.0 / :: / 空 host）对客户端来说要用本机回环地址才能直接连上。
++func apiBaseURL(listen string) string {
++	listen = strings.TrimSpace(listen)
++	host, port, err := net.SplitHostPort(listen)
++	if err != nil {
++		// 只有端口（":7863"）或裸地址（"localhost"）这类残缺写法，尽量兜住。
++		if strings.HasPrefix(listen, ":") {
++			host, port = "", listen[1:]
++		} else if listen != "" {
++			return "http://" + listen + "/v1"
++		} else {
++			return ""
++		}
++	}
++	switch host {
++	case "", "0.0.0.0", "::", "[::]":
++		host = "127.0.0.1"
++	}
++	if port == "" {
++		return ""
++	}
++	return "http://" + net.JoinHostPort(host, port) + "/v1"
++}
+diff --git a/cmd/server/ui_url_windows_test.go b/cmd/server/ui_url_windows_test.go
+new file mode 100644
+index 0000000..50a1aeb
+--- /dev/null
++++ b/cmd/server/ui_url_windows_test.go
+@@ -0,0 +1,24 @@
++//go:build windows
++
++package main
++
++import "testing"
++
++// TestAPIBaseURL 主界面「API 地址」的值由 listen 推导：通配地址给回环、端口跟着配置走。
++func TestAPIBaseURL(t *testing.T) {
++	cases := map[string]string{
++		"127.0.0.1:7863":   "http://127.0.0.1:7863/v1",
++		"0.0.0.0:7863":     "http://127.0.0.1:7863/v1",
++		":7863":            "http://127.0.0.1:7863/v1",
++		"[::]:7863":        "http://127.0.0.1:7863/v1",
++		"localhost:7874":   "http://localhost:7874/v1",
++		"192.168.1.5:7863": "http://192.168.1.5:7863/v1",
++		"[::1]:7863":       "http://[::1]:7863/v1",
++		"":                 "",
++	}
++	for in, want := range cases {
++		if got := apiBaseURL(in); got != want {
++			t.Errorf("apiBaseURL(%q) = %q，应为 %q", in, got, want)
++		}
++	}
++}
+diff --git a/cmd/server/ui_windows.go b/cmd/server/ui_windows.go
+index bf2d809..20812eb 100644
+--- a/cmd/server/ui_windows.go
++++ b/cmd/server/ui_windows.go
+@@ -68,12 +68,13 @@ var (
+ 	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
+ 	procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
+ 
+-	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
+-	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
+-	procGetOpenFileNameW = comdlg32.NewProc("GetOpenFileNameW")
+-	procDragAcceptFiles  = shell32.NewProc("DragAcceptFiles")
+-	procDragQueryFileW   = shell32.NewProc("DragQueryFileW")
+-	procDragFinish       = shell32.NewProc("DragFinish")
++	procShellNotifyIcon      = shell32.NewProc("Shell_NotifyIconW")
++	procShellExecuteW        = shell32.NewProc("ShellExecuteW")
++	procGetOpenFileNameW     = comdlg32.NewProc("GetOpenFileNameW")
++	procCommDlgExtendedError = comdlg32.NewProc("CommDlgExtendedError")
++	procDragAcceptFiles      = shell32.NewProc("DragAcceptFiles")
++	procDragQueryFileW       = shell32.NewProc("DragQueryFileW")
++	procDragFinish           = shell32.NewProc("DragFinish")
+ 
+ 	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
+ 	procCreateMutexW             = kernel32.NewProc("CreateMutexW")
+@@ -148,12 +149,14 @@ var (
+ 	idDetail     = uint16(102)
+ 	idLog        = uint16(103)
+ 	idKey        = uint16(104)
++	idAPIURL     = uint16(105) // 「API 地址」只读框
+ 	idStart      = uint16(201)
+ 	idStop       = uint16(202)
+ 	idPanel      = uint16(203)
+ 	idHide       = uint16(204)
+ 	idCopy       = uint16(205)
+ 	idImport     = uint16(206)
++	idCopyURL    = uint16(207) // 「API 地址」行的复制按钮
+ 	trayCmdShow  = 1
+ 	trayCmdStart = 2
+ 	trayCmdStop  = 3
+@@ -264,7 +267,9 @@ type uiState struct {
+ 	cfgPath string
+ 	apiKey  string
+ 	keyCtl  uintptr
+-	authDir string // 当前生效的 auth_dir（导入凭证时落盘位置）
++	urlCtl  uintptr // API 地址只读框
++	apiURL  string  // http://127.0.0.1:<port>/v1
++	authDir string  // 当前生效的 auth_dir（导入凭证时落盘位置）
+ 	child   *exec.Cmd
+ 	stdin   io.WriteCloser
+ 	childAt time.Time
+@@ -657,9 +662,15 @@ func wndProc(hwnd uintptr, m uint32, wparam, lparam uintptr) uintptr {
+ 		case idPanel:
+ 			ui.openPanel()
+ 		case idImport:
+-			go importCredDialog()
++			importCredDialog() // 模态对话框：在 UI 线程同步弹出（内部自带消息泵）
+ 		case idHide:
+ 			procShowWindow.Call(hwnd, swHide)
++		case idCopyURL:
++			if ui.apiURL != "" {
++				setClipboardText(hwnd, ui.apiURL)
++				ui.appendLog("[ui] API 地址已复制到剪贴板：" + ui.apiURL)
++			}
++			refreshUI()
+ 		case idCopy:
+ 			if ui.apiKey != "" {
+ 				setClipboardText(hwnd, ui.apiKey)
+@@ -736,6 +747,7 @@ func runUI(cfgPath string, startInTray bool) {
+ 	ui.cfgPath = cfgPath
+ 	ui.listen = readListen(cfgPath)
+ 	ui.apiKey = readApiKey(cfgPath)
++	ui.apiURL = apiBaseURL(ui.listen)
+ 	ui.authDir = readAuthDir(cfgPath)
+ 	if f, err := os.OpenFile(filepath.Join(filepath.Dir(cfgPath), "gateway.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+ 		ui.logFile = f
+@@ -799,11 +811,14 @@ func runUI(cfgPath string, startInTray bool) {
+ 	mk("BUTTON", "打开面板", bsPushButton, 234, 76, 100, 30, idPanel)
+ 	mk("BUTTON", "隐藏到托盘", bsPushButton, 342, 76, 110, 30, idHide)
+ 	mk("BUTTON", "导入凭证", bsPushButton, 460, 76, 110, 30, idImport)
+-	mk("STATIC", "API Key：", ssLeft, 18, 116, 64, 24, 0)
+-	ui.keyCtl = mk("EDIT", ui.apiKey, esReadOnly|wsBorder, 88, 116, 560, 24, idKey)
+-	mk("BUTTON", "复制", bsPushButton, 656, 114, 64, 28, idCopy)
+-	mk("STATIC", "运行日志（最近 200 行，同时写入 gateway.log）", ssLeft, 18, 152, 500, 20, 0)
+-	ui.logBox = mk("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 18, 176, 748, 364, idLog)
++	mk("STATIC", "API 地址：", ssLeft, 18, 112, 64, 24, 0)
++	ui.urlCtl = mk("EDIT", ui.apiURL, esReadOnly|wsBorder, 88, 112, 560, 24, idAPIURL)
++	mk("BUTTON", "复制", bsPushButton, 656, 110, 64, 28, idCopyURL)
++	mk("STATIC", "API Key：", ssLeft, 18, 148, 64, 24, 0)
++	ui.keyCtl = mk("EDIT", ui.apiKey, esReadOnly|wsBorder, 88, 148, 560, 24, idKey)
++	mk("BUTTON", "复制", bsPushButton, 656, 146, 64, 28, idCopy)
++	mk("STATIC", "运行日志（最近 200 行，同时写入 gateway.log）", ssLeft, 18, 184, 500, 20, 0)
++	ui.logBox = mk("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 18, 208, 748, 364, idLog)
+ 
+ 	ui.appendLog("[ui] window created")
+ 	if startInTray {
